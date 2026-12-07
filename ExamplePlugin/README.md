@@ -55,6 +55,11 @@ ExampleString=Hello World
 [Settings]
 ExampleNumber=42
 ExampleFloat=3.14
+ExampleRate=60
+ExampleVerbose=false
+
+[Developer]
+ShowDeveloperRows=false
 ```
 
 ### Config Schema Definition
@@ -236,6 +241,14 @@ The config system is **completely optional**. You can:
 exports the list as `GetPluginConfigDisplay`, so the config page shows a button for each common value and a
 number box instead of the slider. The export is optional and needs no interface version bump; a loader without
 this feature ignores it and shows the slider. Drop it if you want the slider everywhere.
+
+### Rows only a developer should see
+
+`ExampleVerbose` ends its `DISPLAY_ENTRIES` row with `1` (`developerOnly`). The list names a switch,
+`Developer` / `ShowDeveloperRows`, a `Boolean` entry of this plugin. The config page draws the flagged row
+only while the switch is on; set `ShowDeveloperRows=true` in `ExamplePlugin.ini` to see it. A hidden row
+still loads, saves and reaches the plugin. If the list names no switch, or the switch is not a `Boolean`
+entry of the plugin, every row is drawn. Older loaders draw every row.
 
 ### Config File Location
 

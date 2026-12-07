@@ -42,6 +42,20 @@ namespace ExamplePluginConfig
 			"An example integer with common values",
 			20.0f,
 			240.0f
+		},
+		{
+			"Settings",
+			"ExampleVerbose",
+			ConfigValueType::Boolean,
+			"false",
+			"An example setting only a developer needs"
+		},
+		{
+			"Developer",
+			"ShowDeveloperRows",
+			ConfigValueType::Boolean,
+			"false",
+			"Show the rows meant for the developer"
 		}
 	};
 
@@ -49,13 +63,19 @@ namespace ExamplePluginConfig
 	// common value and a number box instead of a slider, plus a readable name. Export
 	// it as GetPluginConfigDisplay (see plugin.cpp). A loader without this feature
 	// ignores it and shows the normal slider.
+	// ExampleVerbose ends with 1 (developerOnly): it is drawn only while the Boolean
+	// named by the list's gate, Developer/ShowDeveloperRows, is on. Without a working
+	// gate every row is drawn. The gate row itself can be flagged the same way.
 	static const PluginConfigDisplay DISPLAY_ENTRIES[] = {
-		{ "Settings", "ExampleRate", "Example rate", 6, { 30, 45, 60, 90, 120, 144 } }
+		{ "Settings", "ExampleRate", "Example rate", 6, { 30, 45, 60, 90, 120, 144 } },
+		{ "Settings", "ExampleVerbose", "Verbose messages", 0, {}, 1 }
 	};
 
 	static const PluginConfigDisplayList DISPLAY_LIST = {
 		DISPLAY_ENTRIES,
-		sizeof(DISPLAY_ENTRIES) / sizeof(PluginConfigDisplay)
+		sizeof(DISPLAY_ENTRIES) / sizeof(PluginConfigDisplay),
+		"Developer",
+		"ShowDeveloperRows"
 	};
 
 	static const ConfigSchema SCHEMA = {

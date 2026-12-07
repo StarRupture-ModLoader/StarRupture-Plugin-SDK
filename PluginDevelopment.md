@@ -2368,6 +2368,18 @@ extern "C" __declspec(dllexport) const PluginConfigDisplayList* GetPluginConfigD
 
 Each row names a schema entry's section and key, a label (`nullptr` keeps the key) and up to `PLUGIN_CONFIG_PRESETS_MAX` (8) button values. Values outside the range and repeats are left out. The header comment above `PluginConfigDisplay` has the full rules. `ExamplePlugin` shows it.
 
+To show players only a few rows, add `developerOnly` as the last field of a row (any setting type can be flagged) and name a switch in the list: a `Boolean` entry of your plugin, given as `gateSection` and `gateKey` after the entry count.
+
+```cpp
+static const PluginConfigDisplay kDisplay[] = {
+    { "Display",   "TargetFps",     "Minimum framerate target", 6, { 30, 45, 60, 90, 120, 144 } },
+    { "Developer", "TraceInterval", "Trace interval",           0, {},  1 },   // 1 = developerOnly
+};
+static const PluginConfigDisplayList kDisplayList = { kDisplay, 2, "Developer", "ShowDeveloperRows" };
+```
+
+Flagged rows are drawn only while the switch is on; the loader has no developer mode, so your plugin decides how the switch is turned on (for example a line in its `.ini`). A hidden row still loads, saves and reaches your plugin, and a section whose rows are all hidden has no header. If the list names no switch, or it is not a `Boolean` entry of your plugin, the flag is ignored and every row is drawn. The switch row can be flagged too. Older loaders ignore the export and draw every row.
+
 ---
 
 #### hooks->NativePointers
