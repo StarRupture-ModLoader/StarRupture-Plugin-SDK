@@ -44,6 +44,12 @@ extern "C" {
 		g_beginPlay = PluginMap::Function(scan, self, "UWorld::BeginPlay", nullptr);
 	}
 
+	// Optional export: preset buttons, a number box and readable names on the config page.
+	__declspec(dllexport) const PluginConfigDisplayList* GetPluginConfigDisplay()
+	{
+		return &ExamplePluginConfig::DISPLAY_LIST;
+	}
+
 	__declspec(dllexport) PluginInfo* GetPluginInfo()
 	{
 		return &s_pluginInfo;
