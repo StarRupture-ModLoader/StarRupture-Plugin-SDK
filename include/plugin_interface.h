@@ -4975,8 +4975,60 @@ struct PluginWireInfo
 };
 typedef const PluginWireInfo* (*PluginWireInfoFunc)();
 
+// OPTIONAL seventh export: GetPluginConfigDisplay. It changes how the loader's
+// F2 config page draws some of this plugin's entries: a label to show in place
+// of the key, and, for an Integer entry with a range, a row of preset buttons
+// plus a number box instead of the slider. No interface version bump and no
+// change to ConfigEntry: an older loader never looks for the export, so the
+// plugin loads there and those entries stay a slider with the key as its name.
+//
+//   section, key  The entry this describes, spelled as in its ConfigEntry.
+//                 An entry with no match here, or a match for an entry that
+//                 does not exist, is drawn as before.
+//   label         Shown in place of the key. null or "" keeps the key. Any
+//                 entry type can have one.
+//   presetCount   How many of presets[] are used, 0 to PLUGIN_CONFIG_PRESETS_MAX.
+//   presets       Values for the buttons, drawn in this order. Only used for an
+//                 Integer entry with a range (rangeMax > rangeMin); values
+//                 outside the range and repeats are left out. The button equal
+//                 to the current value is drawn selected; a value that is no
+//                 preset shows in the number box with nothing selected. The box
+//                 takes any whole number and keeps it inside the range.
+//
+// A click on a button or leaving the box saves the value the same way moving
+// the slider did, so the plugin's change notification and Reset work as before.
+//
+// Return a pointer to a static list that stays valid while the DLL is loaded;
+// the loader copies it when the plugin loads.
+//
+// Worked example: PerfTuner's frame-rate target, an Integer entry from 20 to 240.
+//
+//   static const PluginConfigDisplay kDisplay[] = {
+//       { "Display", "TargetFps", "Minimum framerate target", 6, { 30, 45, 60, 90, 120, 144 } },
+//   };
+//   static const PluginConfigDisplayList kDisplayList = { kDisplay, 1 };
+//   extern "C" __declspec(dllexport) const PluginConfigDisplayList* GetPluginConfigDisplay() { return &kDisplayList; }
+#define PLUGIN_CONFIG_PRESETS_MAX 8
+
+struct PluginConfigDisplay
+{
+	const char* section;
+	const char* key;
+	const char* label;
+	int         presetCount;
+	int         presets[PLUGIN_CONFIG_PRESETS_MAX];
+};
+
+struct PluginConfigDisplayList
+{
+	const PluginConfigDisplay* entries;
+	int                        entryCount;
+};
+typedef const PluginConfigDisplayList* (*PluginConfigDisplayFunc)();
+
 #define PLUGIN_GET_INFO_FUNC_NAME   "GetPluginInfo"
 #define PLUGIN_INIT_FUNC_NAME       "PluginInit"
 #define PLUGIN_SHUTDOWN_FUNC_NAME   "PluginShutdown"
 #define PLUGIN_LOAD_HOOKS_FUNC_NAME "OnPluginLoadHooks"
 #define PLUGIN_WIRE_INFO_FUNC_NAME  "GetPluginWireInfo"
+#define PLUGIN_CONFIG_DISPLAY_FUNC_NAME "GetPluginConfigDisplay"
