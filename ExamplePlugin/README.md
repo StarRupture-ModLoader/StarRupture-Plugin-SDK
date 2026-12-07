@@ -230,6 +230,13 @@ The config system is **completely optional**. You can:
 2. **Skip it** - Remove `plugin_config.*` files and related code
 3. **Manual config** - Use `IPluginConfig` directly without schema
 
+### Preset buttons for a number setting
+
+`ExampleRate` is an `Integer` with a range. `plugin_config.h` lists it in `DISPLAY_ENTRIES` and `plugin.cpp`
+exports the list as `GetPluginConfigDisplay`, so the config page shows a button for each common value and a
+number box instead of the slider. The export is optional and needs no interface version bump; a loader without
+this feature ignores it and shows the slider. Drop it if you want the slider everywhere.
+
 ### Config File Location
 
 ```

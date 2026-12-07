@@ -33,7 +33,29 @@ namespace ExamplePluginConfig
 			ConfigValueType::Float,
 			"3.14",
 			"An example float value"
+		},
+		{
+			"Settings",
+			"ExampleRate",
+			ConfigValueType::Integer,
+			"60",
+			"An example integer with common values",
+			20.0f,
+			240.0f
 		}
+	};
+
+	// Optional: how the config page draws an entry. ExampleRate gets a button for each
+	// common value and a number box instead of a slider, plus a readable name. Export
+	// it as GetPluginConfigDisplay (see plugin.cpp). A loader without this feature
+	// ignores it and shows the normal slider.
+	static const PluginConfigDisplay DISPLAY_ENTRIES[] = {
+		{ "Settings", "ExampleRate", "Example rate", 6, { 30, 45, 60, 90, 120, 144 } }
+	};
+
+	static const PluginConfigDisplayList DISPLAY_LIST = {
+		DISPLAY_ENTRIES,
+		sizeof(DISPLAY_ENTRIES) / sizeof(PluginConfigDisplay)
 	};
 
 	static const ConfigSchema SCHEMA = {

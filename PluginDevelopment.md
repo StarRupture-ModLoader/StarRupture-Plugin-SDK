@@ -2355,6 +2355,19 @@ extern "C" __declspec(dllexport) const PluginWireInfo* GetPluginWireInfo() { ret
 
 `wireId` is a number you raise whenever the layout changes. `acceptVersions` is a `;`-separated list of exact version strings with the same layout. The header comment above `PluginWireInfo` has the full rules.
 
+
+**Optional: `GetPluginConfigDisplay`.** An `Integer` config entry with a range is a slider. Export `GetPluginConfigDisplay` to show a button for each common value and a number box instead, and to give any entry a readable name. A loader without this feature ignores the export and shows the slider.
+
+```cpp
+static const PluginConfigDisplay kDisplay[] = {
+    { "Display", "TargetFps", "Minimum framerate target", 6, { 30, 45, 60, 90, 120, 144 } },
+};
+static const PluginConfigDisplayList kDisplayList = { kDisplay, 1 };
+extern "C" __declspec(dllexport) const PluginConfigDisplayList* GetPluginConfigDisplay() { return &kDisplayList; }
+```
+
+Each row names a schema entry's section and key, a label (`nullptr` keeps the key) and up to `PLUGIN_CONFIG_PRESETS_MAX` (8) button values. Values outside the range and repeats are left out. The header comment above `PluginConfigDisplay` has the full rules. `ExamplePlugin` shows it.
+
 ---
 
 #### hooks->NativePointers
