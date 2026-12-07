@@ -4964,8 +4964,79 @@ struct PluginWireInfo
 };
 typedef const PluginWireInfo* (*PluginWireInfoFunc)();
 
+// OPTIONAL seventh export: GetPluginConfigDisplay. It changes how the loader's
+// F2 config page draws some of this plugin's entries: a label to show in place
+// of the key, for an Integer entry with a range a row of preset buttons plus a
+// number box instead of the slider, and rows that only a developer should see.
+// No interface version bump and no
+// change to ConfigEntry: an older loader never looks for the export, so the
+// plugin loads there and those entries stay a slider with the key as its name.
+//
+//   section, key  The entry this describes, spelled as in its ConfigEntry.
+//                 An entry with no match here, or a match for an entry that
+//                 does not exist, is drawn as before.
+//   label         Shown in place of the key. null or "" keeps the key. Any
+//                 entry type can have one.
+//   presetCount   How many of presets[] are used, 0 to PLUGIN_CONFIG_PRESETS_MAX.
+//   presets       Values for the buttons, drawn in this order. Only used for an
+//                 Integer entry with a range (rangeMax > rangeMin); values
+//                 outside the range and repeats are left out. The button equal
+//                 to the current value is drawn selected; a value that is no
+//                 preset shows in the number box with nothing selected. The box
+//                 takes any whole number and keeps it inside the range.
+//   developerOnly 1 draws the row only while the list's gate is on (see below).
+//                 Any entry type can be flagged. It comes after presets, so entries
+//                 written without it still work.
+//
+// A click on a button or leaving the box saves the value the same way moving
+// the slider did, so the plugin's change notification and Reset work as before.
+//
+// Developer-only rows: so players see only a few rows, a plugin can flag the
+// rest and name a switch for them. The switch is a Boolean entry of this same
+// plugin, named by gateSection and gateKey in the list. While its value is on
+// the flagged rows are drawn; while it is off they are not, and a section left
+// with no row has no header either. The loader has no developer mode of its
+// own, so the plugin decides how the switch gets turned on (for instance by
+// telling its developers to set it in the config file). A flagged row that is
+// not drawn still loads, saves and reaches the plugin as always. If the list
+// names no gate, or the gate is no Boolean entry of this plugin, the flag is
+// ignored and every row is drawn. The switch row may be flagged too.
+//
+// Return a pointer to a static list that stays valid while the DLL is loaded;
+// the loader copies it when the plugin loads.
+//
+// Worked example: a plugin's frame-rate target, an Integer entry from 20 to 240.
+//
+//   static const PluginConfigDisplay kDisplay[] = {
+//       { "Display", "TargetFps", "Minimum framerate target", 6, { 30, 45, 60, 90, 120, 144 } },
+//       { "Display", "TraceInterval", "Trace interval (developers)", 0, {}, 1 },
+//   };
+//   static const PluginConfigDisplayList kDisplayList = { kDisplay, 2, "Developer", "ShowDeveloperRows" };
+//   extern "C" __declspec(dllexport) const PluginConfigDisplayList* GetPluginConfigDisplay() { return &kDisplayList; }
+#define PLUGIN_CONFIG_PRESETS_MAX 8
+
+struct PluginConfigDisplay
+{
+	const char* section;
+	const char* key;
+	const char* label;
+	int         presetCount;
+	int         presets[PLUGIN_CONFIG_PRESETS_MAX];
+	int         developerOnly;   // 1: drawn only while the list's gate is on
+};
+
+struct PluginConfigDisplayList
+{
+	const PluginConfigDisplay* entries;
+	int                        entryCount;
+	const char*                gateSection;   // the Boolean entry that switches developer-only rows;
+	const char*                gateKey;       // both null (or empty) for none
+};
+typedef const PluginConfigDisplayList* (*PluginConfigDisplayFunc)();
+
 #define PLUGIN_GET_INFO_FUNC_NAME   "GetPluginInfo"
 #define PLUGIN_INIT_FUNC_NAME       "PluginInit"
 #define PLUGIN_SHUTDOWN_FUNC_NAME   "PluginShutdown"
 #define PLUGIN_LOAD_HOOKS_FUNC_NAME "OnPluginLoadHooks"
 #define PLUGIN_WIRE_INFO_FUNC_NAME  "GetPluginWireInfo"
+#define PLUGIN_CONFIG_DISPLAY_FUNC_NAME "GetPluginConfigDisplay"
