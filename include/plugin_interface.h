@@ -3619,9 +3619,11 @@ enum PluginObjectLookupMode : int32_t
 // ResolveUFunction returns, is marked as garbage / pending kill or has started
 // being destroyed. So a destroyed actor or component that the GC has not freed
 // yet is not returned. An object the GC has found unreachable without anyone
-// marking it as garbage is not detected. Older ModLoaders skip only objects
-// that have started being destroyed. InvokeUFunctionByName and
-// InvokeResolvedUFunction do not check the object you pass in.
+// marking it as garbage is skipped too, on a game build whose version object map
+// has an FUObjectItem::Unreachable row; on any other build it is not detected.
+// Older ModLoaders skip only objects that have started being destroyed.
+// InvokeUFunctionByName and InvokeResolvedUFunction do not check the object you
+// pass in.
 //
 // That holds at the moment of the call only. A pointer kept past the tick can
 // die or be reused: keep an ObjectRef (the SDK's object_ref.h) and use what its
