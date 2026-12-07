@@ -5001,7 +5001,7 @@ typedef const PluginWireInfo* (*PluginWireInfoFunc)();
 // Return a pointer to a static list that stays valid while the DLL is loaded;
 // the loader copies it when the plugin loads.
 //
-// Worked example: PerfTuner's frame-rate target, an Integer entry from 20 to 240.
+// Worked example: a plugin's frame-rate target, an Integer entry from 20 to 240.
 //
 //   static const PluginConfigDisplay kDisplay[] = {
 //       { "Display", "TargetFps", "Minimum framerate target", 6, { 30, 45, 60, 90, 120, 144 } },
