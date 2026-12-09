@@ -1553,9 +1553,17 @@ static_assert(sizeof(PluginFieldResult) == 12, "PluginFieldResult has no structS
 // anything. A key that does not resolve on the running build then turns off
 // the features that list it, and the plugin still loads. A key no feature
 // lists stays core: a miss on it refuses the plugin, as it always did.
-// A field key the loader's map lists as absent on the running build (the
-// class or member arrives with a later build) turns the feature off the same
-// way, and the report says "not in this game version" instead of a failure.
+// A key the loader's map lists as absent on the running build (a class or
+// member that arrives with a later build, or a function this build does not
+// have) turns the feature off the same way, and the report says "not in this
+// game version" instead of a failure.
+//
+// To tell that from a lookup that failed, give the description a notInBuild
+// flag. The loader sets it true when the feature has a key the build does not
+// have and every key of it that missed is such a key, and false otherwise. It
+// reflects the game build only: a server turning the feature off does not set
+// it. `!enabled && notInBuild` means this build has no such code. An older
+// loader never writes it, so it stays false.
 //
 // The keys are the names the plugin passes to the loader: the hookName of a
 // Resolve (for a map key, the key itself, not "<plugin>/<hookName>"), and the
@@ -1580,9 +1588,15 @@ struct PluginFeatureDesc
                                         // when it turns false. From a thread other than the game thread, read it
                                         // with std::atomic_ref<bool> (PluginMapFeature::On() does), so each read
                                         // goes to memory and sees the loader's latest value.
+    bool*              notInBuild;      // may be null. The loader sets *notInBuild = false when the feature is declared,
+                                        // true when a key of it is absent on this build and no other key of it
+                                        // missed or waits, and false again when that stops being so (a late field
+                                        // resolve). A server's list never sets it. A loader without this field never
+                                        // writes it, so start it false. Same rules as `enabled`: read it, never write
+                                        // it, and from another thread read it with std::atomic_ref<bool>.
 };
 
-#define PLUGIN_FEATURE_DESC_INIT { (uint32_t)sizeof(PluginFeatureDesc),                                    nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr }
+#define PLUGIN_FEATURE_DESC_INIT { (uint32_t)sizeof(PluginFeatureDesc),                                    nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr }
 
 // ---------------------------------------------------------------------------
 // IPluginHookScanner -- pattern scanning, and the ONLY place a plugin gets it.

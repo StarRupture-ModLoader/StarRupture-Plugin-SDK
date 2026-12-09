@@ -1249,6 +1249,7 @@ core miss.
 | `keys` | At least one: the `hookName` of a Function, Global or Site request, or a field's `"Class::Member"`. A key listed by two features turns both off. Build it with `PluginMap::KeysOf(rows...)`. |
 | `configKeys` | The `"Section.Key"` config entries the feature drives (`"Section.*"` for a section). May be empty. |
 | `enabled` | Set true on declare, false on a miss. `PluginMap::Feature::On()` reads it. |
+| `notInBuild` | Optional `bool*`, appended after `enabled`. Set true when the feature is off only because the build lacks something it lists, so `!enabled && notInBuild` means this build has no such code, not that a lookup failed. An older loader never writes it, so start it false (false reads as unknown). Read it like `enabled`, with `std::atomic_ref<bool>` from another thread. |
 
 ```cpp
 static PluginMap::Feature s_laser{ "laser", "Mining laser tuning",
