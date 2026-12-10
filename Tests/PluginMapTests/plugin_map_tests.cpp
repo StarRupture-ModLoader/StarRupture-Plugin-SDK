@@ -32,6 +32,8 @@ namespace SDK { struct FWidget { uint8_t bytes[0x10]; }; }
 
 // A Dumper-7 parameter struct as compiled: an in-parameter, then the return.
 namespace SDK::Params { struct Widget_Resize { uint32_t InSize; uint8_t Pad[4]; uint64_t ReturnValue; }; }
+// One that ends in tail padding: the game reflects 9 bytes, sizeof is 16.
+namespace SDK::Params { struct Widget_Flag { uint64_t InValue; bool ReturnValue; }; }
 
 // A scanner that answers ResolveField with a fixed reflected size, and keeps
 // the last request.
@@ -648,6 +650,62 @@ static void TestStrideIsLive()
 	Check(layout.stride == 56, "which for a 0x28 value is 0x38, not a compiled 0x10 or 0x20");
 }
 
+// A row as the loader fills it in on a build that matches the compiled layout.
+static PluginFieldSpec AsBuilt(PluginFieldSpec row)
+{
+	row.offset = row.builtOffset;
+	row.resolvedSize = row.member ? row.builtSize : row.size;
+	return row;
+}
+
+static void TestParamsMatch()
+{
+	printf("ParamsMatch\n");
+	const PluginFieldSpec size   = AsBuilt(SR_PARAMS_SIZE(Widget, Resize));
+	const PluginFieldSpec inSize = AsBuilt(SR_PARAM(Widget, Resize, InSize));
+	const PluginFieldSpec ret    = AsBuilt(SR_PARAM(Widget, Resize, ReturnValue));
+	const PluginFieldSpec widget = AsBuilt(SR_SIZE_CHECK(FWidget));
+
+	Check(inSize.builtSize == 4 && ret.builtSize == 8 && ret.size == 0, "SR_PARAM records the compiled size and asks for none");
+	Check(PluginMap::ParamsMatch(size, { &inSize, &ret }), "the compiled layout matches");
+	Check(PluginMap::ParamsMatch(size, { &ret, &inSize }, { &widget }), "in any order, with a struct row");
+
+	PluginFieldSpec moved = inSize;
+	moved.offset = 4;
+	Check(!PluginMap::ParamsMatch(size, { &moved, &ret }), "a moved parameter does not match");
+	PluginFieldSpec resized = inSize;
+	resized.resolvedSize = 2;
+	Check(!PluginMap::ParamsMatch(size, { &resized, &ret }), "nor a resized one");
+
+	PluginFieldSpec grown = size;
+	grown.resolvedSize = 0x18;
+	Check(!PluginMap::ParamsMatch(grown, { &inSize, &ret }), "an extra trailing parameter does not match");
+	Check(!PluginMap::ParamsMatch(size, { &inSize }), "the caller leaving out the last parameter does not match");
+	Check(!PluginMap::ParamsMatch(size, {}), "nor an empty list");
+	Check(!PluginMap::ParamsMatch(size, { &inSize, nullptr }), "nor a null row");
+
+	const PluginFieldSpec unresolved = SR_PARAM(Widget, Resize, ReturnValue);
+	Check(!PluginMap::ParamsMatch(size, { &inSize, &unresolved }), "an unresolved parameter does not match");
+	const PluginFieldSpec pending = SR_PARAMS_SIZE(Widget, Resize);
+	Check(!PluginMap::ParamsMatch(pending, { &inSize, &ret }), "nor an unresolved block size");
+	Check(!PluginMap::ParamsMatch(ret, { &inSize, &ret }), "a parameter row is not a block size");
+
+	const PluginFieldSpec otherClass = AsBuilt(SR_PARAM(Widget, Flag, InValue));
+	Check(!PluginMap::ParamsMatch(size, { &otherClass, &ret }), "another function's parameter does not match");
+
+	PluginFieldSpec changed = widget;
+	changed.resolvedSize = 0x18;
+	Check(!PluginMap::ParamsMatch(size, { &inSize, &ret }, { &changed }), "a struct of another size does not match");
+	changed.resolvedSize = 0;
+	Check(!PluginMap::ParamsMatch(size, { &inSize, &ret }, { &changed }), "nor an unresolved struct row");
+	Check(!PluginMap::ParamsMatch(size, { &inSize, &ret }, { &inSize }), "nor a parameter passed as a struct");
+
+	PluginFieldSpec flagSize = AsBuilt(SR_PARAMS_SIZE(Widget, Flag));
+	const PluginFieldSpec flagRet = AsBuilt(SR_PARAM(Widget, Flag, ReturnValue));
+	flagSize.resolvedSize = 9;
+	Check(PluginMap::ParamsMatch(flagSize, { &otherClass, &flagRet }), "a live size without the tail padding matches");
+}
+
 int main()
 {
 	printf("SR_SIZE\n");
@@ -769,6 +827,7 @@ int main()
 	TestParamsBlock();
 	TestParamMacros();
 	TestLateParams();
+	TestParamsMatch();
 	TestLayouts();
 	TestMapWalk();
 	TestWalkFailsClosed();
