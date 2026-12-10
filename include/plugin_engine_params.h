@@ -27,7 +27,7 @@
 //
 //   PluginParams::ReflectedBlock p(PluginOptParamBlocks(hooks), self, setTextFn);
 //   if (!p) return;                                    // older loader or unsupported build
-//   if (SDK::FText* in = p.Param<SDK::FText>("InText")) PluginParams::Swap(*in, myText);
+//   if (SDK::FText* in = p.Param<SDK::FText>("InText")) PluginParams::Swap(*in, engineText);
 //   textBlock->ProcessEvent(setTextFn, p.Data());      // game thread
 //   // p's destructor destroys the block
 
@@ -93,7 +93,9 @@ namespace PluginParams
 
     // Exchanges the bytes of two values, so what each owns moves with it. This is
     // how an FString, TArray, TSet, TMap or FText the engine built moves from one
-    // block, or from your own value, into another.
+    // block into another. Only swap into a block a value whose memory the engine
+    // allocated: the block frees it with the engine's allocator, so one of your own
+    // (a literal-backed FString, say) crashes the game.
     template <class T>
     void Swap(T& a, T& b)
     {
