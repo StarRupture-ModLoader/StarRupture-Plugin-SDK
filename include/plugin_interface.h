@@ -1014,19 +1014,25 @@
 // v83 (2026-11-26): Adds IPluginNetworkChannel::SendPacketToServerPlugin and
 //      SendPacketToClientPlugin, appended after IsDeniedByHost: a send addressed
 //      to a named plugin on the other side, for two plugins that work together.
-//      A receiver registers as before, and its handler
-//      can now also get packets from other plugins that name it. Optional use
-//      needs no higher declared need: ask through PluginOptSendToServerPlugin
-//      and PluginOptSendToClientPlugin.
+//      Receiving is unchanged. Optional use needs no higher declared need: ask
+//      through PluginOptSendToServerPlugin and PluginOptSendToClientPlugin.
 //      Also adds the PluginMapFlags bit PLUGIN_HANDLES_HOST_DENY. While a server
 //      has a plugin turned off as a whole, the loader takes its hooks out of the
 //      call path unless the plugin sets that bit: see the notes at the bit. No
 //      layout change, and the bit needs no higher declared need.
 // --- v83 ---
 //
+// v84 (2026-12-10): Adds IPluginParamBlocks and IPluginHooks::ParamBlocks: the
+//      engine builds and destroys the parameter block of a UFunction, so a plugin
+//      can pass and receive strings, containers and text through ProcessEvent.
+//      ParamBlocks is at offset 224. Offset 216 is reserved and always null.
+//      Optional use needs no higher declared need: ask through
+//      PluginOptParamBlocks.
+// --- v84 ---
+//
 #define PLUGIN_INTERFACE_VERSION_MIN 70
-#define PLUGIN_INTERFACE_VERSION_MAX 83
-#define PLUGIN_INTERFACE_VERSION 83
+#define PLUGIN_INTERFACE_VERSION_MAX 84
+#define PLUGIN_INTERFACE_VERSION 84
 
 // The lowest level every loader since v1.23.0 accepts (their MAX is 75 or higher). A plugin that
 // does not set PLUGIN_NEEDS_INTERFACE gets this one.
@@ -1553,9 +1559,17 @@ static_assert(sizeof(PluginFieldResult) == 12, "PluginFieldResult has no structS
 // anything. A key that does not resolve on the running build then turns off
 // the features that list it, and the plugin still loads. A key no feature
 // lists stays core: a miss on it refuses the plugin, as it always did.
-// A field key the loader's map lists as absent on the running build (the
-// class or member arrives with a later build) turns the feature off the same
-// way, and the report says "not in this game version" instead of a failure.
+// A key the loader's map lists as absent on the running build (a class or
+// member that arrives with a later build, or a function this build does not
+// have) turns the feature off the same way, and the report says "not in this
+// game version" instead of a failure.
+//
+// To tell that from a lookup that failed, give the description a notInBuild
+// flag. The loader sets it true when the feature has a key the build does not
+// have and every key of it that missed is such a key, and false otherwise. It
+// reflects the game build only: a server turning the feature off does not set
+// it. `!enabled && notInBuild` means this build has no such code. An older
+// loader never writes it, so it stays false.
 //
 // The keys are the names the plugin passes to the loader: the hookName of a
 // Resolve (for a map key, the key itself, not "<plugin>/<hookName>"), and the
@@ -1580,9 +1594,15 @@ struct PluginFeatureDesc
                                         // when it turns false. From a thread other than the game thread, read it
                                         // with std::atomic_ref<bool> (PluginMapFeature::On() does), so each read
                                         // goes to memory and sees the loader's latest value.
+    bool*              notInBuild;      // may be null. The loader sets *notInBuild = false when the feature is declared,
+                                        // true when a key of it is absent on this build and no other key of it
+                                        // missed or waits, and false again when that stops being so (a late field
+                                        // resolve). A server's list never sets it. A loader without this field never
+                                        // writes it, so start it false. Same rules as `enabled`: read it, never write
+                                        // it, and from another thread read it with std::atomic_ref<bool>.
 };
 
-#define PLUGIN_FEATURE_DESC_INIT { (uint32_t)sizeof(PluginFeatureDesc),                                    nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr }
+#define PLUGIN_FEATURE_DESC_INIT { (uint32_t)sizeof(PluginFeatureDesc),                                    nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr }
 
 // ---------------------------------------------------------------------------
 // IPluginHookScanner -- pattern scanning, and the ONLY place a plugin gets it.
@@ -3283,8 +3303,8 @@ struct IPluginNetworkChannel
 	// plain sends make, with targetPlugin where your own name would be, so it
 	// reaches the handler the target registered itself for typeTag
 	// (RegisterServerMessageHandler or RegisterMessageHandler); its pluginName
-	// argument is the target's own name. The receiver is not told which plugin
-	// sent it: if that matters, say so in the payload, and treat it as unproven.
+	// argument is the target's own name. The receiver is not told who sent it:
+	// if that matters, say so in the payload, and treat it as unproven.
 	//
 	// SendPacketToServerPlugin is the client side, SendPacketToClientPlugin the
 	// authority side (dedicated server or listen host). Both return:
@@ -3294,8 +3314,8 @@ struct IPluginNetworkChannel
 	//      has no connection (the listen host's own controller has none). Also
 	//      returned when the send itself fails.
 	//  -1  the other side does not have targetPlugin loaded. To the server this
-	//      is known only from a list the server sends after you join; until it
-	//      arrives, or from an older server, the packet goes out and returns 1.
+	//      is known only from a list the server sends after you join; from an
+	//      older server, whose ack has no list, the packet goes out and returns 1.
 	//      From v83 a server sends its list again about a second after its
 	//      plugins change; an older one sends it only when you report, so a
 	//      plugin it loads later returns -1 until then. A very long list can be
@@ -3606,7 +3626,7 @@ struct PluginObjectInfo
 	int32_t  objectIndex;
 };
 
-// Filters layered on top of the existing BeginDestroyed/FinishDestroyed skip,
+// Filters layered on top of the walker's dead-object skip,
 // so plugins never need to know raw EObjectFlags bit values themselves.
 enum PluginObjectLookupMode : int32_t
 {
@@ -3615,6 +3635,19 @@ enum PluginObjectLookupMode : int32_t
 	PluginObjectLookup_CDOOnly      = 2, // only ClassDefaultObject
 };
 
+// What the walker guarantees: no object it returns, and no function
+// ResolveUFunction returns, is marked as garbage / pending kill or has started
+// being destroyed. So a destroyed actor or component that the GC has not freed
+// yet is not returned. An object the GC has found unreachable without anyone
+// marking it as garbage is skipped too, on a game build whose version object map
+// has an FUObjectItem::Unreachable row; on any other build it is not detected.
+// Older ModLoaders skip only objects that have started being destroyed.
+// InvokeUFunctionByName and InvokeResolvedUFunction do not check the object you
+// pass in.
+//
+// That holds at the moment of the call only. A pointer kept past the tick can
+// die or be reused: keep an ObjectRef (the SDK's object_ref.h) and use what its
+// Get() returns.
 struct IPluginObjectWalker
 {
 	// True once GObjects is populated (i.e. after EngineInit). Plugins must
@@ -4547,6 +4580,44 @@ static_assert(offsetof(IPluginRegistry, GetDeclaredFeatures) == 1 * sizeof(void*
 static_assert(offsetof(IPluginRegistry, GetFeatureCatalog)   == 2 * sizeof(void*), "v80 layout");
 static_assert(sizeof(IPluginRegistry)                        == 3 * sizeof(void*), "v80 layout");
 
+// ---------------------------------------------------------------------------
+// Engine-built parameter blocks (v84)
+//
+// The block ProcessEvent takes for one UFunction, constructed and destroyed by
+// the engine, so every string, array, set, map, text and struct in it starts
+// valid and is freed properly.
+//
+// Ownership: the block owns everything in it, and Destroy frees it all. Never
+// memcpy a string, array, set, map or text from a game object or another block
+// into it. Object pointers in a block are not seen by the garbage collector:
+// create, call and destroy in the same tick.
+//
+// Create and Destroy are game thread only, which excludes PluginInit and any
+// other call before the first tick. IsAvailable is false when this game build
+// lacks the engine functions: turn the feature off then.
+// ---------------------------------------------------------------------------
+struct IPluginParamBlocks
+{
+	bool  (*IsAvailable)();
+	// function: a UFunction*. Null on failure, with the reason in the log.
+	void* (*Create)(const IPluginSelf* self, void* function);
+	// Address of the named parameter inside the block (the return value is
+	// "ReturnValue"), or null for an unknown block or name. Case is ignored.
+	// outSize, which may be null, gets the parameter's size in bytes.
+	void* (*GetParam)(void* block, const char* name, uint32_t* outSize);
+	// True when the block was destroyed or released. False, with nothing
+	// touched, for a pointer that is not a live block, and off the game thread,
+	// where the block stays allocated. When the function has since been
+	// unloaded, the block's memory is freed but what it holds is leaked.
+	bool  (*Destroy)(const IPluginSelf* self, void* block);
+};
+
+static_assert(offsetof(IPluginParamBlocks, IsAvailable) == 0 * sizeof(void*), "v84 layout");
+static_assert(offsetof(IPluginParamBlocks, Create)      == 1 * sizeof(void*), "v84 layout");
+static_assert(offsetof(IPluginParamBlocks, GetParam)    == 2 * sizeof(void*), "v84 layout");
+static_assert(offsetof(IPluginParamBlocks, Destroy)     == 3 * sizeof(void*), "v84 layout");
+static_assert(sizeof(IPluginParamBlocks)                == 4 * sizeof(void*), "v84 layout");
+
 struct IPluginHooks
 {
 	IPluginSpawnerHooks*   Spawner;        // v14
@@ -4573,7 +4644,8 @@ struct IPluginHooks
 	IPluginConsole*        Console;         // v63 -- appended at end, do not relocate
 	IPluginGameMenu*       GameMenu;        // v64 -- client only, null on server/generic; appended at end, do not relocate
 	IPluginPak*            Pak;             // v67 -- all builds; appended at end, do not relocate
-	// Raise PLUGIN_NEEDS_INTERFACE to 77 to use Images, 79 for HostRules, 80 for Registry.
+	// Raise PLUGIN_NEEDS_INTERFACE to 77 to use Images, 79 for HostRules, 80 for Registry,
+	// 84 for ParamBlocks.
 #if PLUGIN_NEEDS_INTERFACE >= 77
 	IPluginImages*         Images;          // v77 -- client only, null on server/generic; appended at end, do not relocate
 #endif
@@ -4582,6 +4654,10 @@ struct IPluginHooks
 #endif
 #if PLUGIN_NEEDS_INTERFACE >= 80
 	IPluginRegistry*       Registry;        // v80 -- every build; absent below v80; appended at end, do not relocate
+#endif
+#if PLUGIN_NEEDS_INTERFACE >= 84
+	void*                  ReservedConfigAdmin; // v84 -- reserved, always null; do not relocate
+	IPluginParamBlocks*    ParamBlocks;     // v84 -- server and client builds, null on generic; absent below v84; appended at end, do not relocate
 #endif
 };
 
@@ -4594,6 +4670,10 @@ static_assert(offsetof(IPluginHooks, HostRules) == 200, "v79 starts where v77 en
 #endif
 #if PLUGIN_NEEDS_INTERFACE >= 80
 static_assert(offsetof(IPluginHooks, Registry)  == 208, "v80 starts where v79 ended");
+#endif
+#if PLUGIN_NEEDS_INTERFACE >= 84
+static_assert(offsetof(IPluginHooks, ReservedConfigAdmin) == 216, "v84 starts where v80 ended");
+static_assert(offsetof(IPluginHooks, ParamBlocks)         == 224, "v84 layout");
 #endif
 
 // ---------------------------------------------------------------------------
@@ -4619,6 +4699,7 @@ constexpr size_t PLUGIN_OPT_OFFSET_HOST_RULES_STATE       = 136;    // IPluginNe
 constexpr size_t PLUGIN_OPT_OFFSET_HOST_DENIED            = 144;    // IPluginNetworkChannel::IsDeniedByHost, v82
 constexpr size_t PLUGIN_OPT_OFFSET_SEND_TO_SERVER_PLUGIN  = 152;    // IPluginNetworkChannel::SendPacketToServerPlugin, v83
 constexpr size_t PLUGIN_OPT_OFFSET_SEND_TO_CLIENT_PLUGIN  = 160;    // IPluginNetworkChannel::SendPacketToClientPlugin, v83
+constexpr size_t PLUGIN_OPT_OFFSET_PARAM_BLOCKS           = 224;    // IPluginHooks::ParamBlocks, v84
 
 #if PLUGIN_NEEDS_INTERFACE >= 77
 static_assert(offsetof(IPluginHooks, Images) == PLUGIN_OPT_OFFSET_IMAGES, "optional offset: Images");
@@ -4642,6 +4723,9 @@ static_assert(offsetof(IPluginNetworkChannel, IsDeniedByHost) == PLUGIN_OPT_OFFS
 #if PLUGIN_NEEDS_INTERFACE >= 83
 static_assert(offsetof(IPluginNetworkChannel, SendPacketToServerPlugin) == PLUGIN_OPT_OFFSET_SEND_TO_SERVER_PLUGIN, "optional offset: SendPacketToServerPlugin");
 static_assert(offsetof(IPluginNetworkChannel, SendPacketToClientPlugin) == PLUGIN_OPT_OFFSET_SEND_TO_CLIENT_PLUGIN, "optional offset: SendPacketToClientPlugin");
+#endif
+#if PLUGIN_NEEDS_INTERFACE >= 84
+static_assert(offsetof(IPluginHooks, ParamBlocks) == PLUGIN_OPT_OFFSET_PARAM_BLOCKS, "optional offset: ParamBlocks");
 #endif
 
 // The slot of a table at a byte offset, read only after PluginHostHas said the table has it.
@@ -4733,6 +4817,14 @@ inline PluginSendToClientPluginFunc PluginOptSendToClientPlugin(const IPluginNet
 }
 #endif
 
+#if PLUGIN_OPTIONAL_INTERFACE >= 84
+// IPluginHooks::ParamBlocks. Null on a generic build as the member is.
+inline IPluginParamBlocks* PluginOptParamBlocks(const IPluginHooks* hooks)
+{
+	return (hooks && PluginHostHas(84)) ? PluginOptSlot<IPluginParamBlocks*>(hooks, PLUGIN_OPT_OFFSET_PARAM_BLOCKS) : nullptr;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Plugin build target
 // ---------------------------------------------------------------------------
@@ -4775,10 +4867,7 @@ enum PluginMapFlags : uint32_t
     // calls its original and hands back the result (or its effect sits behind
     // a feature that is now off, or a per-call IsDeniedByHost check), what was
     // already applied is undone, and it all comes back on an allow. The loader
-    // then leaves the plugin's hooks running. While the plugin is turned off as
-    // a whole, the loader also turns every feature it declared off, so
-    // Feature::On() reads false: a plugin that gates each detour and tick change
-    // on its features needs no separate read of IsDeniedByHost.
+    // then leaves the plugin's hooks running.
     //
     // Without it, for as long as the plugin is turned off as a whole, the
     // loader takes these out of the call path:
@@ -5015,6 +5104,8 @@ typedef const PluginWireInfo* (*PluginWireInfoFunc)();
 //   extern "C" __declspec(dllexport) const PluginConfigDisplayList* GetPluginConfigDisplay() { return &kDisplayList; }
 #define PLUGIN_CONFIG_PRESETS_MAX 8
 
+// This layout is fixed: the loader strides the array by its own sizeof, so a new
+// field means a new export, not a longer struct.
 struct PluginConfigDisplay
 {
 	const char* section;
