@@ -1279,7 +1279,8 @@ Game-SDK functions that look their function up themselves
 (`StaticClass()->GetFunction(...)`) are unchanged: calling one whose function is missing on the
 running build can still crash.
 `Init` still returns false when the loader has no usable SDK globals. A dedicated server build is
-not affected: its Game-SDK has no such lookup, and `Init` installs none.
+not affected: the loader supplies it no function lookup, so `Init` installs none and its Game-SDK
+finds functions as compiled, which holds only on that Game-SDK's own build.
 
 **The world.** When `Init` returns true and the loader found `GWorld`, `SDK::UWorld::GetWorld()`
 reads it. With no `GWorld` from the loader, it works as the Game-SDK compiled it on that Game-SDK's

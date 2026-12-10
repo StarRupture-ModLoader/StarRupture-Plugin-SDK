@@ -1121,8 +1121,9 @@ namespace PluginSdkRuntime
     // What the SDK's wrappers call, in place of its fixed FindFunctionChecked,
     // to get the UFunction of a Blueprint call. A function that cannot be had
     // is answered with InSDKUtils::InertFunction, never null: the call then
-    // does nothing and returns default values. The server SDK has no such
-    // lookup. Init installs it; plugins call neither of these themselves.
+    // does nothing and returns default values. Init installs it; plugins call
+    // neither of these themselves. Not on a server build: the loader supplies
+    // no lookup there, so the server SDK keeps its own.
     namespace BlueprintLookup
     {
         // The engine's UClass::FindFunctionByName.
