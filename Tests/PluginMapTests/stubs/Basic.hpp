@@ -31,7 +31,7 @@ namespace SDK
 
 	namespace InSDKUtils
 	{
-		inline uintptr_t GetImageBase() { return 0; }
+		inline uintptr_t GetImageBase() { return 0x140000000; }
 #ifdef SDK_RUNTIME_OVERRIDES
 		inline UFunction* (*FindFunctionOverride)(const UObject* Obj, uint64 Name) = nullptr;
 		inline void* const* GWorldOverride = nullptr;

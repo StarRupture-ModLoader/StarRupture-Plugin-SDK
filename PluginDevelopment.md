@@ -1252,8 +1252,8 @@ rebuild your plugin:
    `node <path to apply-runtime-overrides.mjs> <your Game-SDK root>`. It edits the `Client` and
    `Server` folders, is safe to run again, and writes nothing if the dumped code is not what it
    expects.
-2. Compile the Game-SDK's `CoreUObject_functions.cpp` in your plugin project. A client build uses
-   `UClass::GetFunction` from it.
+2. Compile the Game-SDK's `CoreUObject_functions.cpp` in your plugin project. Client and server
+   builds both use `UClass::GetFunction` from it.
 3. Call `Init` first in `PluginInit` and pass your plugin's `self`. Without `self` the lookup
    writes nothing to the log.
 
@@ -1265,7 +1265,7 @@ extern "C" __declspec(dllexport) bool PluginInit(IPluginSelf* self)
 }
 ```
 
-**Blueprint calls** here are the Client Game-SDK functions that find their function through
+**Blueprint calls** here are the Game-SDK functions that find their function through
 `InSDKUtils::FindFunctionChecked`. After `Init`:
 
 | The ModLoader | What a Blueprint call does | Log |
@@ -1278,9 +1278,11 @@ A call that does nothing returns default (zeroed or empty) values, so check what
 Game-SDK functions that look their function up themselves
 (`StaticClass()->GetFunction(...)`) are unchanged: calling one whose function is missing on the
 running build can still crash.
-`Init` still returns false when the loader has no usable SDK globals. A dedicated server build is
-not affected: the loader supplies it no function lookup, so `Init` installs none and its Game-SDK
-finds functions as compiled, which holds only on that Game-SDK's own build.
+`Init` still returns false when the loader has no usable SDK globals.
+
+A dedicated server build follows the same table, with one difference. When the loader gives no
+lookup and the server is the Game-SDK's own build (or there are no usable SDK globals), the
+Game-SDK keeps finding functions as compiled.
 
 **The world.** When `Init` returns true and the loader found `GWorld`, `SDK::UWorld::GetWorld()`
 reads it. With no `GWorld` from the loader, it works as the Game-SDK compiled it on that Game-SDK's

@@ -782,8 +782,8 @@ static void TestSdkRuntime()
 
 	// No world pointer on the SDK's build: the dumped read stays.
 	reset(48, engineFind);
-	g_sdkGlobals.gobjects = SDK::Offsets::GObjects;
-	g_sdkGlobals.appendString = SDK::Offsets::AppendString;
+	g_sdkGlobals.gobjects = InSDKUtils::GetImageBase() + SDK::Offsets::GObjects;
+	g_sdkGlobals.appendString = InSDKUtils::GetImageBase() + SDK::Offsets::AppendString;
 	g_sdkGlobals.gworld = 0;
 	InSDKUtils::GWorldOverride = reinterpret_cast<void* const*>(&world);
 	PluginSdkRuntime::Init(&hooks, &self);
@@ -795,8 +795,8 @@ static void TestSdkRuntime()
 	const auto onSdkData = [&](uint32_t structSize, uintptr_t find)
 	{
 		reset(structSize, find);
-		g_sdkGlobals.gobjects = SDK::Offsets::GObjects;
-		g_sdkGlobals.appendString = SDK::Offsets::AppendString;
+		g_sdkGlobals.gobjects = InSDKUtils::GetImageBase() + SDK::Offsets::GObjects;
+		g_sdkGlobals.appendString = InSDKUtils::GetImageBase() + SDK::Offsets::AppendString;
 		InSDKUtils::FindFunctionOverride = &PluginSdkRuntime::BlueprintLookup::Refuse;
 	};
 	for (const uint32_t structSize : { 40u, 48u })
