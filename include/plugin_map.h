@@ -1117,13 +1117,13 @@ struct PluginLazyField
 // loader's InitManually does not reach it.
 namespace PluginSdkRuntime
 {
-#if defined(SDK_RUNTIME_OVERRIDES) && !defined(MODLOADER_SERVER_BUILD)
+#ifdef SDK_RUNTIME_OVERRIDES
     // What the SDK's wrappers call, in place of its fixed FindFunctionChecked,
     // to get the UFunction of a Blueprint call. A function that cannot be had
     // is answered with InSDKUtils::InertFunction, never null: the call then
     // does nothing and returns default values. Init installs it; plugins call
-    // neither of these themselves. Not on a server build: the loader supplies
-    // no lookup there, so the server SDK keeps its own.
+    // neither of these themselves. A server build keeps its SDK's own lookup
+    // unless the loader supplies one or the exe is not the SDK's.
     namespace BlueprintLookup
     {
         // The engine's UClass::FindFunctionByName.
@@ -1199,6 +1199,17 @@ namespace PluginSdkRuntime
             State& state = Get();
             state.self = self;
             state.engine = supplied ? reinterpret_cast<EngineFind>(globals->findFunctionByName) : nullptr;
+#ifdef MODLOADER_SERVER_BUILD
+            // The compiled lookup is right on the SDK's own exe, which GObjects
+            // and AppendString tell (a server's GWorld is not at Offsets::GWorld).
+            const uintptr_t base = SDK::InSDKUtils::GetImageBase();
+            if (!state.engine && (!globals || (globals->gobjects == base + SDK::Offsets::GObjects
+                && globals->appendString == base + SDK::Offsets::AppendString)))
+            {
+                SDK::InSDKUtils::FindFunctionOverride = nullptr;
+                return;
+            }
+#endif
             // A build the version object map doesn't cover gets the feature off.
             // An older loader gets the class search even when OnSdkBuild() holds:
             // that compares data globals only, not where the dumped function is.
@@ -1252,12 +1263,13 @@ namespace PluginSdkRuntime
     // loader does not run this plugin on any other build. The globals' GWorld
     // is kept for GetWorld, which uses it wherever it is not Offsets::GWorld.
     //
-    // On a client build it also takes over the SDK's Blueprint function lookup,
-    // whatever it returns (BlueprintLookup above): the engine's, from the
-    // globals; off, when they have a place for it but no address; otherwise a
-    // search of the object's own class, which does not find a function that
-    // only an interface declares. `self` is for the log lines saying which of
-    // these is in use and which calls were skipped; null logs nothing.
+    // It also takes over the SDK's Blueprint function lookup, whatever it
+    // returns (BlueprintLookup above): the engine's, from the globals; off, when
+    // they have a place for it but no address; otherwise a search of the
+    // object's own class, which does not find a function that only an interface
+    // declares. A server build without an address keeps the SDK's own lookup
+    // on the SDK's exe. `self` is for the log lines saying which of these is in
+    // use and which calls were skipped; null logs nothing.
     inline bool Init(IPluginHooks* hooks, [[maybe_unused]] const IPluginSelf* self = nullptr)
     {
         const PluginSdkGlobals* globals = hooks && hooks->Engine && hooks->Engine->GetSdkGlobals
@@ -1279,7 +1291,7 @@ namespace PluginSdkRuntime
                 : OnSdkBuild() ? nullptr : &noWorld;
 #endif
         }
-#if defined(SDK_RUNTIME_OVERRIDES) && !defined(MODLOADER_SERVER_BUILD)
+#ifdef SDK_RUNTIME_OVERRIDES
         BlueprintLookup::Install(usable ? globals : nullptr, self);
 #endif
         return usable;
