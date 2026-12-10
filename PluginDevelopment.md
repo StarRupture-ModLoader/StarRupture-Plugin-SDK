@@ -49,6 +49,7 @@ This guide covers building the mod loader from source, creating new plugins, the
      - [hooks->Console (IPluginConsole)](#hooks-console)
      - [hooks->GameMenu (IPluginGameMenu) -- Client only](#hooks-gamemenu)
      - [hooks->Pak (IPluginPak)](#hooks-pak)
+   - [Calling a UFunction with an engine-built block](#calling-a-ufunction-with-an-engine-built-block)
 7. [Interface Version Changelog](#interface-version-changelog)
 8. [Troubleshooting](#troubleshooting)
 
@@ -1205,6 +1206,49 @@ struct (a game struct keeps it across a resize unless its members change); an en
 `FName` or `FGameplayTag` has a fixed one. Each view checks the container before it yields
 anything: the counts, the used-slot bits, the free list and every element's hash fields must agree
 with the layout, which a wrong stride or alignment does not do.
+
+#### Checking a generated parameter struct
+
+You can keep a Game-SDK wrapper, or fill a `Params::` struct yourself, if the running game lays
+the parameters out as your SDK does. `PluginMap::ParamsMatch` checks that. The rows come from the
+version object map (version map from here on). This needs ModLoader 1.23.2 or later.
+
+1. Declare an `SR_PARAMS_SIZE` row for the function, an `SR_PARAM` row for every parameter (out
+   parameters and `ReturnValue` too) and an `SR_SIZE_CHECK` row for each struct that is a parameter
+   or an element of an array parameter.
+2. List them all in a feature and resolve them in `OnPluginLoadHooks`.
+3. Make the call only when the feature is on and `ParamsMatch` is true.
+
+```cpp
+#include <UMG_classes.hpp>
+#include <UMG_parameters.hpp>
+#include "plugin_interface.h"
+#include "plugin_map.h"
+
+static auto g_setBrushSize = SR_PARAMS_SIZE(Image, SetBrush);
+static auto g_setBrushIn   = SR_PARAM(Image, SetBrush, InBrush);
+static auto g_slateBrush   = SR_SIZE_CHECK(FSlateBrush);
+
+static PluginMap::Feature g_brush{ "image-brush", "Image brush",
+    PluginMap::KeysOf(g_setBrushSize, g_setBrushIn, g_slateBrush), {} };
+static bool g_brushLayoutOk = false;
+
+// In OnPluginLoadHooks:
+PluginMap::DeclareFeatures(scanner, self, g_brush);
+PluginMap::ResolveFields(scanner, self, g_setBrushSize, g_setBrushIn, g_slateBrush);
+g_brushLayoutOk = PluginMap::ParamsMatch(g_setBrushSize, { &g_setBrushIn }, { &g_slateBrush });
+
+// On the game thread:
+if (g_brush.On() && g_brushLayoutOk)
+    image->SetBrush(brush);
+```
+
+- Leaving out a parameter at the end makes the check false. Types are not checked, and a parameter a
+  game build adds inside an existing padding gap is not seen.
+- If the function is gone, the feature stays off. Do not call the wrapper then.
+- When the check fails but you still want the call, build the block from the same rows
+  (`PluginMap::ParamsBlock`) or use an
+  [engine-built block](#calling-a-ufunction-with-an-engine-built-block).
 
 #### GetWorld: the viewport's world
 
@@ -3398,6 +3442,95 @@ down. Full guide: `PakLoading.md` in the mod loader repository.
 
 ---
 
+### Calling a UFunction with an engine-built block
+
+`ProcessEvent` takes one block of memory holding every parameter. With interface 84 (ModLoader
+1.29.0) the game builds that block for you from its own description of the function, so each string,
+array, set, map, text and struct in it starts valid, and all of it is freed when you are done. The
+layout is the running game's, whatever your SDK says.
+
+`plugin_engine_params.h` wraps it as `PluginParams::ReflectedBlock`.
+
+1. To keep loading on older loaders, add `PLUGIN_OPTIONAL_INTERFACE=84` to the preprocessor
+   definitions of every configuration (the same in every file) and put `PLUGIN_EXPORT_HOST_INFO()`
+   in one `.cpp`. A plugin that cannot work without the block sets `PLUGIN_NEEDS_INTERFACE=84`
+   instead and uses `hooks->ParamBlocks`.
+2. Include `plugin_interface.h`, then the Game-SDK headers, then `plugin_engine_params.h`.
+3. On the game thread, create the block, fill it, call, and let it go out of scope in the same tick.
+
+This sets a text block's text. The `FText` is built by a first block and moved into the second:
+
+```cpp
+#include "plugin_interface.h"
+#include <Engine_classes.hpp>
+#include <UMG_classes.hpp>
+#include "plugin_engine_params.h"
+
+PLUGIN_EXPORT_HOST_INFO()   // once, in one .cpp file
+
+// Game thread only.
+bool SetLabel(const IPluginSelf* self, SDK::UTextBlock* label, const wchar_t* text)
+{
+    IPluginHooks* hooks = self->hooks;
+    IPluginParamBlocks* blocks = PluginOptParamBlocks(hooks);
+    if (!blocks || !blocks->IsAvailable() || !hooks->ObjectWalker->IsReady())
+        return false;   // needs ModLoader 1.29.0, or this game build is not supported
+
+    // Native functions stay loaded, so look them up once.
+    static void* toText = hooks->ObjectWalker->ResolveUFunction("KismetTextLibrary", "Conv_StringToText");
+    static void* setText = hooks->ObjectWalker->ResolveUFunction("TextBlock", "SetText");
+    if (!toText || !setText)
+        return false;
+
+    PluginParams::ReflectedBlock convert(blocks, self, static_cast<SDK::UFunction*>(toText));
+    PluginParams::ReflectedBlock apply(blocks, self, static_cast<SDK::UFunction*>(setText));
+    if (!convert || !apply)
+        return false;   // ModLoader.log says why
+
+    SDK::FString* in = convert.Param<SDK::FString>("InString");
+    SDK::FText* made = convert.Param<SDK::FText>("ReturnValue");
+    SDK::FText* out = apply.Param<SDK::FText>("InText");
+    if (!in || !made || !out || !PluginParams::SetString(hooks, *in, text))
+        return false;
+
+    hooks->ObjectWalker->InvokeResolvedUFunction(
+        SDK::UKismetTextLibrary::GetDefaultObj(), toText, convert.Data());
+    PluginParams::Swap(*out, *made);   // each block now frees exactly what it holds
+    return hooks->ObjectWalker->InvokeResolvedUFunction(label, setText, apply.Data());
+}
+```
+
+`Param<T>` returns null for a name the function does not have, or when the parameter is not
+`sizeof(T)` bytes in this game build. The return value is named `ReturnValue`.
+
+**Ownership.** The block owns everything in it and frees it all. Never copy a string, array, set,
+map or text from a game object or another block into it with `=` or `memcpy`. Use these:
+
+| To fill | Use |
+|---|---|
+| A number, bool, name, object pointer or plain struct | Write it through the `Param<T>` pointer |
+| An `FString` | `PluginParams::SetString` |
+| A `TArray` of plain elements | `PluginParams::SetArray`, then write the elements |
+| Anything the engine returned to you (string, array, set, map, text) | `PluginParams::Swap` |
+
+The garbage collector does not see object pointers in a block, which is why a block lives for one
+tick only.
+
+**Limits.**
+
+- Types are not checked, only sizes.
+- You cannot add entries to a `TSet` or `TMap`. Leave it empty, read it as an output, or swap in one
+  the engine returned.
+- You cannot fill an array whose elements own memory (strings, arrays, text), for the same reason.
+- `Create` and `Destroy` work on the game thread only, so not in `PluginInit`.
+
+**Freeing what the engine gave you.** A string or array returned by a Game-SDK call is yours to free.
+`PluginParams::FreeEngineString`, `FreeEngineArray` (the buffer only, not what the elements own) and
+`FreeEngineStringArray` do it with the engine's allocator. Use them only on memory the engine
+allocated, never on a literal or your own buffer.
+
+---
+
 ## Interface Version Changelog
 
 The loader refuses a plugin only when its declared `interfaceVersion` is above the loader's own `PLUGIN_INTERFACE_VERSION_MAX` (`PLUGIN_INTERFACE_VERSION_MIN` is not enforced). A plugin declares the lowest level it uses (see "Interface versioning" in the SDK README), so one built on a newer SDK still loads on older loaders. All interface structs are append-only, so older plugins still load without recompilation.
@@ -3477,8 +3610,9 @@ The loader refuses a plugin only when its declared `interfaceVersion` is above t
 | v81     | no          | **Host rules state.** `IPluginNetworkChannel::GetHostRulesState`, appended after `GetServerAddress`: whether the joined server's rule set is in effect on the plugins' feature flags. Reach it with `PluginOptHostRulesState`. |
 | v82     | no          | **Denied by the host.** `IPluginNetworkChannel::IsDeniedByHost`, appended after `GetHostRulesState`: whether the joined server has turned this plugin off as a whole. Reach it with `PluginOptHostDenied`. |
 | v83     | no          | **Sends that name their target plugin, and a hook flag (ModLoader 1.28.0 or newer).** `SendPacketToServerPlugin` and `SendPacketToClientPlugin`, appended to `IPluginNetworkChannel`; reach them with `PluginOptSendToServerPlugin` and `PluginOptSendToClientPlugin`. Also the `PluginInfo::mapFlags` bit `PLUGIN_HANDLES_HOST_DENY`: while a server has a plugin turned off as a whole, the loader skips its hooks unless it sets the bit. See [When a server turns your plugin off](#when-a-server-turns-your-plugin-off). |
+| v84     | no          | **Engine-built parameter blocks (ModLoader 1.29.0 or newer).** `IPluginHooks::ParamBlocks`, reached with `PluginOptParamBlocks`. See [Calling a UFunction with an engine-built block](#calling-a-ufunction-with-an-engine-built-block). |
 
-The current `PLUGIN_INTERFACE_VERSION_MIN` is **70** and `PLUGIN_INTERFACE_VERSION_MAX` is **83** (see `plugin_interface.h` for the authoritative value and full per-version changelog comments).
+The current `PLUGIN_INTERFACE_VERSION_MIN` is **70** and `PLUGIN_INTERFACE_VERSION_MAX` is **84** (see `plugin_interface.h` for the authoritative value and full per-version changelog comments).
 
 A plugin declares **`PLUGIN_DECLARED_INTERFACE`**, which is the level set by `PLUGIN_NEEDS_INTERFACE` in its project (75 when unset). The header hides every member above that level, so the compiler tells you when a member needs a newer ModLoader: ModLoader 1.24.0 or newer for 77 (image library), 1.25.0 for 78, 1.27.0 for 79; older loaders reject a plugin declaring more than their own maximum. A plugin that uses nothing above 75 loads on ModLoader 1.23.0 and later.
 

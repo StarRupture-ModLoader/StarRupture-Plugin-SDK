@@ -12,6 +12,7 @@ Making one DLL run on every game build? Start with [MultiVersionGuide.md](MultiV
 | `include/plugin_network_helpers.h` | Typed helpers for sending and receiving network packets |
 | `include/plugin_map.h` | Helpers for game functions, members and globals from the loader's version map (v72) |
 | `include/plugin_version_map.h` | `plugin_map.h` plus the plugin's own rows from a generated `version_map.generated.h` |
+| `include/plugin_engine_params.h` | `PluginParams`: frees strings and arrays the engine returned, and wraps the engine-built parameter block (interface 84, ModLoader 1.29.0) |
 | `include/object_ref.h` | `ObjectRef<T>`: a UObject reference that is safe to keep past the tick it was read on |
 | `include/item_icons.h` | `ItemIcons::Loader`: loads item icons the first time they are drawn, a few per tick (`icon_requests.h` is its request queue) |
 | `include/plugin_images.h` | `PluginImages::Image`: draws an image from the loader's image library, or reserves its space while it loads (interface 77, loader 1.24.0 or newer) |
