@@ -553,6 +553,7 @@ jobs:
           }
 
           gh release create $tag @assets `
+            --target ${{ github.sha }} `
             --title "$env:RELEASE_TITLE $tag" `
             @notesArgs `
             --generate-notes
