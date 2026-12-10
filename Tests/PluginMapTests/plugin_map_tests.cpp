@@ -751,12 +751,17 @@ static void TestSdkRuntime()
 	Check(g_warns.size() == 4 && g_warns[2].find("a null object") != std::string::npos, "a null object is named as one");
 	Check(g_warns.size() == 4 && g_warns[3].find("an object with no class") != std::string::npos, "and a null class as that");
 
-	// No globals: the class search, and the SDK's world stays as compiled.
+	// No globals: the SDK's world stays as compiled. A client searches the
+	// class; a server keeps its SDK's own lookup.
 	reset(48, engineFind);
 	g_noGlobals = true;
 	Check(!PluginSdkRuntime::Init(&hooks, &self), "no globals: Init says so");
 	Check(InSDKUtils::GWorldOverride == nullptr, "and leaves the world as compiled");
+#ifdef MODLOADER_SERVER_BUILD
+	Check(InSDKUtils::FindFunctionOverride == nullptr && g_infos.empty() && g_warns.empty(), "and the SDK's lookup, quietly");
+#else
 	Check(look(&object, "OwnEvent") == &own && g_engineCalls == 0 && g_infos.size() == 1, "with the class search and its note");
+#endif
 
 	// Without self: the same lookup, nothing logged.
 	reset(40, 0);
@@ -783,6 +788,40 @@ static void TestSdkRuntime()
 	InSDKUtils::GWorldOverride = reinterpret_cast<void* const*>(&world);
 	PluginSdkRuntime::Init(&hooks, &self);
 	Check(PluginSdkRuntime::OnSdkBuild() && InSDKUtils::GWorldOverride == nullptr, "on the SDK's build, no world pointer leaves the dumped read");
+
+#ifdef MODLOADER_SERVER_BUILD
+	// The SDK's own exe: GObjects and AppendString where Offsets:: has them.
+	// The world pointer set by reset is elsewhere, as a server's is.
+	const auto onSdkData = [&](uint32_t structSize, uintptr_t find)
+	{
+		reset(structSize, find);
+		g_sdkGlobals.gobjects = SDK::Offsets::GObjects;
+		g_sdkGlobals.appendString = SDK::Offsets::AppendString;
+		InSDKUtils::FindFunctionOverride = &PluginSdkRuntime::BlueprintLookup::Refuse;
+	};
+	for (const uint32_t structSize : { 40u, 48u })
+	{
+		onSdkData(structSize, 0);
+		Check(PluginSdkRuntime::Init(&hooks, &self), "on the SDK's exe with no address");
+		Check(InSDKUtils::FindFunctionOverride == nullptr, "the SDK's own lookup is kept");
+		Check(g_infos.empty() && g_warns.empty(), "with nothing to say");
+	}
+
+	onSdkData(48, engineFind);
+	PluginSdkRuntime::Init(&hooks, &self);
+	g_engineResult = &own;
+	Check(look(&object, "InterfaceEvent") == &own && g_engineCalls == 1, "on the SDK's exe a supplied lookup is used");
+
+	// Either global moved is another build.
+	onSdkData(48, 0);
+	g_sdkGlobals.gobjects = 0x1000;
+	PluginSdkRuntime::Init(&hooks, &self);
+	Check(standIn(look(&object, "OwnEvent")), "GObjects moved with no address: off");
+	onSdkData(40, 0);
+	g_sdkGlobals.appendString = 0x2000;
+	PluginSdkRuntime::Init(&hooks, &self);
+	Check(look(&object, "OwnEvent") == &own && g_engineCalls == 0, "AppendString moved, older loader: the class search");
+#endif
 
 	PluginSdkRuntime::Globals() = nullptr;
 }

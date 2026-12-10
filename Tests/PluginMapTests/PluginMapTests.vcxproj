@@ -6,6 +6,9 @@
     msbuild Tests\PluginMapTests\PluginMapTests.vcxproj /p:Configuration=Release /p:Platform=x64
     build\tests\plugin_map_tests.exe
 
+  /p:ServerBuild=true builds the dedicated server's side of the header, as
+  build\tests\plugin_map_tests_server.exe.
+
   stubs\ stands in for the game SDK headers, so nothing else is compiled.
 -->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
@@ -35,6 +38,10 @@
     <IntDir>$(MSBuildThisFileDirectory)..\..\obj\Tests\PluginMapTests\</IntDir>
     <TargetName>plugin_map_tests</TargetName>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(ServerBuild)'=='true'">
+    <IntDir>$(MSBuildThisFileDirectory)..\..\obj\Tests\PluginMapTestsServer\</IntDir>
+    <TargetName>plugin_map_tests_server</TargetName>
+  </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
@@ -48,6 +55,11 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(ServerBuild)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>MODLOADER_SERVER_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="plugin_map_tests.cpp" />
