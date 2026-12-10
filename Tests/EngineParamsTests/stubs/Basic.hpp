@@ -1,5 +1,5 @@
 #pragma once
-// Stand-in for the parts of the Dumper-7 containers that
+// Stand-in for the parts of the Dumper-7 types that
 // include/plugin_engine_params.h touches, so the tests build without the game
 // SDK. Names and layout match the real SDK: the data pointer, then Num and Max,
 // all protected, and FString a TArray of wchar_t.
@@ -31,4 +31,11 @@ namespace SDK
 	public:
 		using TArray::TArray;
 	};
+
+	// Opaque stand-ins: only their bytes matter to Swap.
+	struct FText { uint8_t Bytes[0x10]; };
+	struct TSet  { uint8_t Bytes[0x50]; };
+	struct TMap  { uint8_t Bytes[0x50]; };
+
+	class UFunction {};
 }
