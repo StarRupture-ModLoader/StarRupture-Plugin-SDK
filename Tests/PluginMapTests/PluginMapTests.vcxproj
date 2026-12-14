@@ -6,6 +6,9 @@
     msbuild Tests\PluginMapTests\PluginMapTests.vcxproj /p:Configuration=Release /p:Platform=x64
     build\tests\plugin_map_tests.exe
 
+  Add /p:NoRuntimeOverrides=true to both to test against a Game SDK without
+  the runtime overrides (build\tests\plugin_map_tests_no_overrides.exe).
+
   stubs\ stands in for the game SDK headers, so nothing else is compiled.
 -->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
@@ -35,6 +38,10 @@
     <IntDir>$(MSBuildThisFileDirectory)..\..\obj\Tests\PluginMapTests\</IntDir>
     <TargetName>plugin_map_tests</TargetName>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(NoRuntimeOverrides)'=='true'">
+    <IntDir>$(MSBuildThisFileDirectory)..\..\obj\Tests\PluginMapTestsNoOverrides\</IntDir>
+    <TargetName>plugin_map_tests_no_overrides</TargetName>
+  </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
@@ -48,6 +55,11 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(NoRuntimeOverrides)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>STUB_NO_RUNTIME_OVERRIDES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="plugin_map_tests.cpp" />

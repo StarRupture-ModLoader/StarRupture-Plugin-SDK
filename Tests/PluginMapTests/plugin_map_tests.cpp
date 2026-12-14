@@ -648,6 +648,116 @@ static void TestStrideIsLive()
 	Check(layout.stride == 56, "which for a 0x28 value is 0x38, not a compiled 0x10 or 0x20");
 }
 
+// The parts of UWorld and UEngine that PluginSdkRuntime::GetWorld uses.
+// GetWorld() is the SDK's: the override when there is one, else the world its
+// Offsets::GWorld names, which here is g_offsetsWorld.
+struct FakeWorld
+{
+	static FakeWorld* GetWorld();
+};
+static FakeWorld g_offsetsWorld, g_loaderWorld, g_viewportWorld;
+
+FakeWorld* FakeWorld::GetWorld()
+{
+#ifdef SDK_RUNTIME_OVERRIDES
+	if (SDK::InSDKUtils::GWorldOverride)
+		return static_cast<FakeWorld*>(*SDK::InSDKUtils::GWorldOverride);
+#endif
+	return &g_offsetsWorld;
+}
+
+// Class is what the reflection path compiles against; no test reaches it.
+struct FakeClass { int32_t Index; FName Name; };
+
+struct FakeViewport
+{
+	FakeWorld* World;
+	FakeClass* Class = nullptr;
+};
+
+struct FakeEngine
+{
+	FakeViewport* GameViewport = nullptr;
+	FakeClass* Class = nullptr;
+	static inline FakeEngine* Current = nullptr;
+	static FakeEngine* GetEngine() { return Current; }
+};
+
+static PluginSdkGlobals g_sdkGlobals{};
+static const PluginSdkGlobals* FakeGetSdkGlobals() { return &g_sdkGlobals; }
+
+// Forgets what an earlier Init left, then runs Init against `globals`.
+static bool InitWith(const PluginSdkGlobals& globals)
+{
+	PluginSdkRuntime::Globals() = nullptr;
+#ifdef SDK_RUNTIME_OVERRIDES
+	SDK::InSDKUtils::GWorldOverride = nullptr;
+#endif
+	g_sdkGlobals = globals;
+	static IPluginEngineEvents engine{};
+	engine.GetSdkGlobals = &FakeGetSdkGlobals;
+	static IPluginHooks hooks{};
+	hooks.Engine = &engine;
+	return PluginSdkRuntime::Init(&hooks);
+}
+
+static void TestWorld()
+{
+	printf("World\n");
+	static FakeWorld* loaderGWorld = &g_loaderWorld;
+	FakeViewport viewport{ &g_viewportWorld };
+	FakeEngine engine;
+	const auto get = [] { return PluginSdkRuntime::GetWorld<FakeWorld, FakeEngine>(); };
+
+	PluginSdkGlobals onBuild{};
+	onBuild.structSize = sizeof(PluginSdkGlobals);
+	onBuild.gobjects = SDK::Offsets::GObjects;
+	onBuild.appendString = SDK::Offsets::AppendString;
+	onBuild.gworld = reinterpret_cast<uintptr_t>(&loaderGWorld);
+
+	FakeEngine::Current = nullptr;
+	Check(PluginSdkRuntime::Globals() == nullptr && get() == &g_offsetsWorld, "without Init the SDK's own GetWorld is used");
+
+	PluginSdkGlobals unusable = onBuild;
+	unusable.gobjects = 0;
+	Check(!InitWith(unusable), "globals without GObjects are refused");
+	Check(FakeWorld::GetWorld() == &g_offsetsWorld && get() == &g_offsetsWorld, "and leave the SDK's GetWorld alone");
+
+	Check(InitWith(onBuild), "Init takes the globals");
+	Check(PluginSdkRuntime::OnSdkBuild(), "a GWorld apart from Offsets::GWorld is still the SDK's build");
+#ifdef SDK_RUNTIME_OVERRIDES
+	Check(FakeWorld::GetWorld() == &g_loaderWorld, "the SDK's GetWorld reads the loader's GWorld");
+#else
+	Check(FakeWorld::GetWorld() == &g_offsetsWorld, "an SDK without the override keeps its GetWorld");
+#endif
+	Check(get() == &g_loaderWorld, "no engine: the loader's GWorld");
+	FakeEngine::Current = &engine;
+	Check(get() == &g_loaderWorld, "no viewport: the loader's GWorld");
+	engine.GameViewport = &viewport;
+	Check(get() == &g_viewportWorld, "a viewport: its world");
+	engine.GameViewport = nullptr;
+	loaderGWorld = nullptr;
+	Check(get() == nullptr, "a null GWorld is followed");
+	loaderGWorld = &g_loaderWorld;
+
+	PluginSdkGlobals noWorld = onBuild;
+	noWorld.gworld = 0;
+	Check(InitWith(noWorld) && PluginSdkRuntime::OnSdkBuild(), "globals without GWorld are taken");
+#ifdef SDK_RUNTIME_OVERRIDES
+	Check(FakeWorld::GetWorld() == nullptr && get() == nullptr, "with no loader GWorld the world is null");
+#else
+	Check(get() == &g_offsetsWorld, "with no loader GWorld the SDK's GetWorld is used");
+#endif
+
+	PluginSdkGlobals offBuild = onBuild;
+	offBuild.gobjects += 8;
+	Check(InitWith(offBuild) && !PluginSdkRuntime::OnSdkBuild(), "moved GObjects is another build");
+	engine.GameViewport = &viewport;
+	Check(get() == &g_loaderWorld, "off the SDK's build, with no reflection, the loader's GWorld");
+
+	FakeEngine::Current = nullptr;
+}
+
 int main()
 {
 	printf("SR_SIZE\n");
@@ -775,6 +885,7 @@ int main()
 	TestMapWalk();
 	TestWalkFailsClosed();
 	TestStrideIsLive();
+	TestWorld();
 
 	printf("%d checks, %d failed\n", g_checks, g_failed);
 	return g_failed ? 1 : 0;

@@ -1122,10 +1122,12 @@ namespace PluginSdkRuntime
     }
 
     // Takes the globals and points the SDK's GObjects and FName::AppendString
-    // at them. False when the loader has none to give; the SDK then keeps its
-    // Offsets::, which hold only on the build it was generated for, and the
-    // loader does not run this plugin on any other build. The globals' GWorld
-    // is kept for GetWorld, which uses it wherever it is not Offsets::GWorld.
+    // at them, and its UWorld::GetWorld at their GWorld (at a null world when
+    // they have none). False when the loader has none to give; the SDK then
+    // keeps its Offsets::, which hold only on the build it was generated for,
+    // and the loader does not run this plugin on any other build. A Game SDK
+    // without SDK_RUNTIME_OVERRIDES has no world override: its
+    // UWorld::GetWorld still reads Offsets::GWorld.
     inline bool Init(IPluginHooks* hooks)
     {
         const PluginSdkGlobals* globals = hooks && hooks->Engine && hooks->Engine->GetSdkGlobals
@@ -1136,19 +1138,24 @@ namespace PluginSdkRuntime
         SDK::FName::InitManually(reinterpret_cast<void*>(globals->appendString));
         Globals() = globals;
         ObjectProperties() = hooks->ObjectProperties;
+#ifdef SDK_RUNTIME_OVERRIDES
+        static void* const noWorld = nullptr;
+        SDK::InSDKUtils::GWorldOverride = globals->gworld
+            ? reinterpret_cast<void* const*>(globals->gworld) : &noWorld;
+#endif
         return true;
     }
 
     // True when the SDK's Offsets:: can be used as compiled: no globals from
     // the loader, or its GObjects and AppendString are where Offsets:: has
-    // them and its GWorld (when it found one) is the one Offsets::GWorld names.
+    // them. GWorld is not part of the test: Offsets::GWorld is not the engine's
+    // GWorld global.
     inline bool OnSdkBuild()
     {
         const PluginSdkGlobals* globals = Globals();
         const uintptr_t base = SDK::InSDKUtils::GetImageBase();
         return !globals || (globals->gobjects == base + SDK::Offsets::GObjects
-            && globals->appendString == base + SDK::Offsets::AppendString
-            && (!globals->gworld || globals->gworld == base + SDK::Offsets::GWorld));
+            && globals->appendString == base + SDK::Offsets::AppendString);
     }
 
     // The current world, in place of SDK::UWorld::GetWorld(): the world of the
@@ -1162,13 +1169,13 @@ namespace PluginSdkRuntime
     // world being played. The viewport's world and GWorld are both kept by
     // the game's world context, so they go null together on travel.
     //
-    // Where the loader's globals match the SDK's Offsets:: (GObjects,
-    // AppendString and GWorld) the members are read as compiled. Anywhere
-    // else they are found by name in the running game's reflection, and their
-    // size checked, the way the loader's map reads a reflected member. GWorld
-    // (the one the loader found) only when there is no engine or no viewport
-    // yet (before the engine is up, and on a dedicated server), or when a
-    // member is not found on this build.
+    // Where the loader's globals match the SDK's Offsets:: (GObjects and
+    // AppendString) the members are read as compiled. Anywhere else they are
+    // found by name in the running game's reflection, and their size checked,
+    // the way the loader's map reads a reflected member. GWorld (the one the
+    // loader found) only when there is no engine or no viewport yet (before
+    // the engine is up, and on a dedicated server), or when a member is not
+    // found on this build.
     template <class World = SDK::UWorld, class Engine = SDK::UEngine>
     World* GetWorld()
     {
@@ -1177,6 +1184,11 @@ namespace PluginSdkRuntime
         {
             if (engine && engine->GameViewport)
                 return static_cast<World*>(engine->GameViewport->World);
+#ifndef SDK_RUNTIME_OVERRIDES
+            // Init could not point this SDK's GetWorld at the loader's GWorld.
+            if (const PluginSdkGlobals* globals = Globals(); globals && globals->gworld)
+                return *reinterpret_cast<World* const*>(globals->gworld);
+#endif
             return World::GetWorld();
         }
 

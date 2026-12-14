@@ -2,6 +2,10 @@
 // Stand-in for the Dumper-7 Basic.hpp and the parts of CoreUObject and the
 // container header that include/plugin_map.h touches, so the tests build
 // without the game SDK. Names, members and signatures match the real SDK.
+// STUB_NO_RUNTIME_OVERRIDES stands for a Game SDK without the runtime overrides.
+#ifndef STUB_NO_RUNTIME_OVERRIDES
+#define SDK_RUNTIME_OVERRIDES 1
+#endif
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,14 +19,17 @@ namespace SDK
 
 	namespace Offsets
 	{
-		constexpr int32 GObjects = 0;
-		constexpr int32 AppendString = 0;
-		constexpr int32 GWorld = 0;
+		constexpr int32 GObjects = 0x100;
+		constexpr int32 AppendString = 0x200;
+		constexpr int32 GWorld = 0x300;
 	}
 
 	namespace InSDKUtils
 	{
 		inline uintptr_t GetImageBase() { return 0; }
+#ifdef SDK_RUNTIME_OVERRIDES
+		inline void* const* GWorldOverride = nullptr;
+#endif
 	}
 
 	enum class EClassCastFlags : uint64
