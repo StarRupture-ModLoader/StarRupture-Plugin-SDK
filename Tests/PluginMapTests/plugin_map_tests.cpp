@@ -735,6 +735,8 @@ int main()
 		Check(PluginMap::EnumValue("ECrPlayerControlState", "Normal", value) == PluginMap::EnumLookup::Found && value == 0, "a first entry of 0 is found");
 		Check(PluginMap::EnumValue("ECrMassLogisticsType", "Storage", value) == PluginMap::EnumLookup::Found && value == 1, "an unqualified entry is found");
 
+		Check(PluginMap::EnumValue("ECrPlayerControlState", "buildmode", value) == PluginMap::EnumLookup::Found && value == 1, "an entry is matched ignoring case");
+
 		value = 77;
 		Check(PluginMap::EnumValue("ECrPlayerControlState", "FlyMode", value) == PluginMap::EnumLookup::EntryMissing, "a missing entry is reported as such");
 		Check(value == 77, "and leaves the value alone");

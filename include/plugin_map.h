@@ -897,9 +897,10 @@ namespace PluginMap
         for (int32_t i = 0; entry && i < uenum->Names.Num(); ++i)
         {
             // An entry is stored as "EnumName::Entry" (a plain enum: "Entry").
+            // Matched ignoring case, as the game compares names.
             const std::string name = uenum->Names[i].First.ToString();
             const size_t scope = name.rfind("::");
-            if (name.compare(scope == std::string::npos ? 0 : scope + 2, std::string::npos, entry) == 0)
+            if (_stricmp(name.c_str() + (scope == std::string::npos ? 0 : scope + 2), entry) == 0)
             {
                 value = uenum->Names[i].Second;
                 return EnumLookup::Found;
