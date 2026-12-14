@@ -1006,6 +1006,8 @@ it for any build. What a plugin does with the size decides which row to ask for.
   Before reaching for it, see [When a struct's size can change](#when-a-structs-size-can-change-live-size-check-buffer-map-walk):
   most of these uses can read in place, copy the members they need, or use a buffer or a map walk of the live size.
 
+When the Game SDK skips a call because its parameter size changed, a returned `FText`, or a struct holding one (such as `FCrTabDescriptor` or `FCrMenuConfig`), is empty: reading it is safe, but passing it back to the game would likely crash.
+
 ```cpp
 static auto g_skillSize = SR_SIZE(FCrSkillData);        // stepped through: the live size
 static auto g_paramsSize = SR_SIZE_CHECK(FCrEnviroWaveSettings);   // returned by value: checked
