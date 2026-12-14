@@ -6,7 +6,7 @@
 // Each case builds a tiny project that imports the props file, against a fake Game-SDK in a temp dir.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -258,15 +258,17 @@ test('the props imported before the include path is set: the build passes and wa
 });
 
 const REAL_SDK = join(SDK_ROOT, 'StarRupture SDK');
-test('this repo\'s own Game-SDK: Client 130045, Server 127004, a stale pin only warns', { skip: !MSBUILD ? 'MSBuild not found (set MSBUILD)' : !existsSync(join(REAL_SDK, 'Client', 'build_cl.txt')) ? 'submodule not checked out' : false }, () => {
+test('this repo\'s own Game-SDK: each configuration declares its headers\' build, a stale pin only warns', { skip: !MSBUILD ? 'MSBuild not found (set MSBUILD)' : !existsSync(join(REAL_SDK, 'Client', 'build_cl.txt')) ? 'submodule not checked out' : false }, () => {
+  const clientCl = Number(readFileSync(join(REAL_SDK, 'Client', 'build_cl.txt'), 'utf8').trim());
+  const serverCl = Number(readFileSync(join(REAL_SDK, 'Server', 'build_cl.txt'), 'utf8').trim());
   const c = build({ GameSDKRoot: REAL_SDK, Configuration: 'Client Release' });
   assert.ok(c.ok, c.out);
-  assert.equal(c.define, def(130045));
+  assert.equal(c.define, def(clientCl));
   const s = build({ GameSDKRoot: REAL_SDK, Configuration: 'Server Release' });
   assert.ok(s.ok, s.out);
-  assert.equal(s.define, def(127004));
-  const stale = build({ GameSDKRoot: REAL_SDK, Configuration: 'Client Release', PluginGameBuiltCL: '127004' });
+  assert.equal(s.define, def(serverCl));
+  const stale = build({ GameSDKRoot: REAL_SDK, Configuration: 'Client Release', PluginGameBuiltCL: String(clientCl - 1) });
   assert.ok(stale.ok, stale.out);
-  assert.equal(stale.define, def(130045));
+  assert.equal(stale.define, def(clientCl));
   assert.deepEqual(stale.warnings, ['PLUGINCL004']);
 });
