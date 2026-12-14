@@ -986,7 +986,7 @@ SDK::UWorld* world = PluginSdkRuntime::GetWorld();     // instead of SDK::UWorld
 | `PluginMap::EnumValue(enumName, entry, value)` | A game enum entry's number, read by name from the running game's `UEnum`: `Found` (written to `value`), `EntryMissing` or `EnumMissing`. Game thread only; look it up once and keep it. |
 | `PluginMap::ResolveFields(scan, self, fields...)` | `ResolveField` for each, every one asked even after a failure, so the log lists them all. Sends `PLUGIN_GAME_BUILT_CL` as `builtCL`. True when all resolved. |
 | `PluginVersionMap::Attach(request)`, `PluginVersionMap::ResolveFields(...)` | `plugin_version_map.h`: the same with your generated rows for the key and its `kBuiltCL`. |
-| `PluginSdkRuntime::Init(self->hooks)`, `GetWorld()`, `Globals()` | Points your copy of the SDK's `GObjects` and `FName::AppendString` at the running build's, from `GetSdkGlobals`. `GetWorld()` replaces `SDK::UWorld::GetWorld()`: it gives the game viewport's world, not `GWorld` (see [GetWorld](#getworld-the-viewports-world)). Game thread only. |
+| `PluginSdkRuntime::Init(self->hooks)`, `GetWorld()`, `Globals()` | Points your copy of the SDK's `GObjects`, `FName::AppendString` and `UWorld::GetWorld` at the running build's `GObjects`, `AppendString` and `GWorld`, from `GetSdkGlobals`. `GetWorld()` replaces `SDK::UWorld::GetWorld()`: it gives the game viewport's world, not `GWorld` (see [GetWorld](#getworld-the-viewports-world)). Game thread only. |
 | `PluginLazyField<T>{ "Member" }` | A member the plugin can live without: a Blueprint (`_C`) member, which has no SDK offset, or a native member whose feature turns off when it is missing. `In(hooks->ObjectProperties, object)` looks it up by name on first use, checks its size against `sizeof(T)` and caches the offset per class; null when it is not there. Game thread only. |
 
 #### Struct sizes: live or checked
@@ -1211,8 +1211,8 @@ with the layout, which a wrong stride or alignment does not do.
 #### GetWorld: the viewport's world
 
 `PluginSdkRuntime::GetWorld()` returns `UEngine::GameViewport->World`, the world the player sees.
-`SDK::UWorld::GetWorld()` returns the engine's `GWorld` global, and that is not always the same
-world. A plugin that creates a world of its own (MiniMap's sprite capture world is one: a preview
+`SDK::UWorld::GetWorld()` returns the engine's `GWorld` global (after `Init`, see below), and that
+is not always the same world. A plugin that creates a world of its own (MiniMap's sprite capture world is one: a preview
 world the engine is not told about) can leave `GWorld` pointing at it. Every plugin reading `GWorld`
 then sees a world with no game state and no player, and waits for the game world for the rest of the
 session. The viewport's world cannot be such a world, because only the engine's own world context
@@ -1224,6 +1224,13 @@ they are looked up by name in the running game's reflection and their size is ch
 loader's map reads a reflected member (`PluginLazyField`, through `hooks->ObjectProperties`).
 `GetWorld()` falls back to `GWorld` only when there is no engine or no viewport yet (before the
 engine is up, and on a dedicated server, which has no viewport), or when a member is not found.
+
+`Init` points your SDK's `UWorld::GetWorld()` at the `GWorld` the loader found, or at a null world
+when it found none. `Offsets::GWorld`, the Game SDK's own, is not the engine's global, so it is not
+part of the test for the SDK's own build. A plugin that never calls `PluginSdkRuntime::Init` gets no
+override: its `SDK::UWorld::GetWorld()` still reads `Offsets::GWorld`. A Game SDK without
+`SDK_RUNTIME_OVERRIDES` has no override to set, so there only `PluginSdkRuntime::GetWorld()` reads
+the loader's `GWorld`.
 
 The loader does the same for its own reads (`SdkGlobals::GetWorld`), and its world-start events pass
 the world that began play, not a global getter's result.
