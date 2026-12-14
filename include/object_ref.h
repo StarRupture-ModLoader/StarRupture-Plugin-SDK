@@ -30,6 +30,14 @@
 //
 // Game thread only. Get() on the game thread is meant not to race a free, so
 // call it there.
+
+// The inline namespace is part of the mangled name. Some plugins carry their own
+// global ObjectRef with a smaller layout, and without it the linker could fold
+// the inline members of the two together inside one DLL. Code still writes
+// ObjectRef<T>; do not forward declare it outside this namespace.
+inline namespace ObjectRefByName
+{
+
 template<typename T>
 class ObjectRef
 {
@@ -94,3 +102,5 @@ private:
     const SDK::UClass* m_class = nullptr;
     uint64_t          m_name  = 0;
 };
+
+} // inline namespace ObjectRefByName
