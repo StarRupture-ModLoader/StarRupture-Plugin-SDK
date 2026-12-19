@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { check, main, applyAllow, stripNonCode, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
+import { check, main, listSources, applyAllow, stripNonCode, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
 
 const member = (type, name, off) => `\t${type.padEnd(45)} ${name};`.padEnd(70) + ` // 0x${off.toString(16).padStart(4, '0')}(0x0008)(ZeroConstructor)`;
 
@@ -1262,4 +1262,18 @@ test('a member read on a template parameter is not a suspect', () => {
   ].join('\n') });
   assert.deepEqual(kinds(r), ['suspect']);
   assert.deepEqual(r.findings.map((f) => f.line), [7]);
+});
+
+test('a source root given directly is scanned even when its own name is a skipped directory name', () => {
+  const root = mkdtempSync(join(tmpdir(), 'r3src-'));
+  try {
+    const inc = join(root, 'plugin-sdk', 'include');
+    mkdirSync(join(inc, 'plugin-sdk'), { recursive: true });
+    writeFileSync(join(inc, 'a.h'), 'struct A {};\n');
+    writeFileSync(join(inc, 'plugin-sdk', 'b.h'), 'struct B {};\n');
+    const files = listSources([join(root, 'plugin-sdk')]).map((p) => p.slice(root.length).replace(/\\/g, '/'));
+    assert.deepEqual(files, ['/plugin-sdk/include/a.h']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
