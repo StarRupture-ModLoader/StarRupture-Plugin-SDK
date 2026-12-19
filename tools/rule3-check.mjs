@@ -1602,21 +1602,23 @@ function pathRoot(file, sources) {
   }
 }
 
-export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index = null, operationStats = null }) {
+export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = 'auto', index = null, operationStats = null }) {
   const allow = loadAllow(allowFile);
   const idx = index ?? loadSdkIndex(sdkDir);
   const ctx = new Context({ index: idx, allow, plugin });
   const files = listSources(sources);
-  const codes = files.map((f) => {
+  // Declaration-only roots: parsed to register types, never reported and never part of the migrated check.
+  const declFiles = listSources(decls.filter((d) => existsSync(d))).filter((f) => !files.includes(f));
+  const codes = [...files, ...declFiles].map((f, i) => {
     const code = stripNonCode(readFileSync(f, 'utf8'));
-    return { file: f, code, tokens: prepareFile(code, operationStats) };
+    return { file: f, code, tokens: prepareFile(code, operationStats), declOnly: i >= files.length };
   });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');
   const scan = (c, collect, registerTypes) => {
     if (operationStats) operationStats.scanFiles = (operationStats.scanFiles ?? 0) + 1;
     return scanFile(ctx, rel(c.file), c, collect, registerTypes);
   };
-  const migrated = codes.some((c) => declaresMigrated(c.code));
+  const migrated = codes.some((c) => !c.declOnly && declaresMigrated(c.code));
   const forwardRefs = new Map();
   for (const c of codes) {
     const result = scan(c, true);
@@ -1636,6 +1638,7 @@ export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index
   const all = [];
   let unresolved = 0;
   for (const c of codes) {
+    if (c.declOnly) continue;
     const r = scan(c, false);
     all.push(...r.findings);
     unresolved += r.unresolved;
@@ -1662,22 +1665,23 @@ export function formatFinding(f, severity, prefix = '') {
 }
 
 function parseArgs(argv) {
-  const o = { source: [], mode: 'auto' };
+  const o = { source: [], decls: [], mode: 'auto' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const v = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
     if (a === '--plugin') o.plugin = v();
     else if (a === '--sdk') o.sdk = v();
     else if (a === '--source') o.source.push(v());
+    else if (a === '--decls') o.decls.push(v());
     else if (a === '--allow') o.allow = v();
     else if (a === '--mode') o.mode = v();
     else if (a === '--json') o.json = v();
     else throw new Error(`unknown argument ${a}`);
   }
-  if (!o.plugin || !o.sdk || !o.source.length) throw new Error('usage: rule3-check.mjs --plugin <name> --sdk <dir> --source <dir>... [--allow f] [--mode auto|enforce|report] [--json f]');
+  if (!o.plugin || !o.sdk || !o.source.length) throw new Error('usage: rule3-check.mjs --plugin <name> --sdk <dir> --source <dir>... [--decls <dir>...] [--allow f] [--mode auto|enforce|report] [--json f]');
   if (!['auto', 'enforce', 'report'].includes(o.mode)) throw new Error(`--mode ${o.mode}: use auto, enforce or report`);
   o.allow ??= join(dirname(fileURLToPath(import.meta.url)), 'rule3-allow.json');
-  for (const [k, p] of [['--sdk', o.sdk], ...o.source.map((s) => ['--source', s]), ['--allow', o.allow]]) if (!existsSync(p)) throw new Error(`${k} ${p}: not found`);
+  for (const [k, p] of [['--sdk', o.sdk], ...o.source.map((s) => ['--source', s]),  ['--allow', o.allow]]) if (!existsSync(p)) throw new Error(`${k} ${p}: not found`);
   return o;
 }
 
@@ -1686,7 +1690,7 @@ export function main(argv) {
   try { o = parseArgs(argv); } catch (e) { process.stderr.write(`rule3-check: ${e.message}\n`); return EXIT_USAGE; }
   let r;
   try {
-    r = check({ plugin: o.plugin, sdkDir: o.sdk, sources: o.source.map((s) => s.replace(/[\\/]+$/, '') || s), allowFile: o.allow, mode: o.mode });
+    r = check({ plugin: o.plugin, sdkDir: o.sdk, sources: o.source.map((s) => s.replace(/[\\/]+$/, '') || s), decls: o.decls.map((s) => s.replace(/[\\/]+$/, '') || s), allowFile: o.allow, mode: o.mode });
   } catch (e) { process.stderr.write(`rule3-check: ${e.message}\n`); return EXIT_USAGE; }
   const base = o.source.length === 1 ? o.source[0].replace(/[\\/]+$/, '') + sep : '';
   const sev = r.enforced ? 'error' : 'warning';

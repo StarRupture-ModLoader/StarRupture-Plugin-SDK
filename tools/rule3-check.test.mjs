@@ -1277,3 +1277,78 @@ test('a source root given directly is scanned even when its own name is a skippe
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ---- --decls: declaration-only roots --------------------------------------
+
+function runDecls(files, declFiles, { parent = 'decls', mode = 'auto' } = {}) {
+  const f = fixture(files);
+  const dir = join(f.root, parent, 'include');
+  mkdirSync(dir, { recursive: true });
+  for (const [name, body] of Object.entries(declFiles)) writeFileSync(join(dir, name), body);
+  const out = join(f.root, 'out.json');
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = () => true;
+  try {
+    const code = main(['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--decls', dir, '--allow', f.allowFile, '--mode', mode, '--json', out]);
+    return { code, json: JSON.parse(readFileSync(out, 'utf8')) };
+  } finally {
+    process.stdout.write = write;
+    f.done();
+  }
+}
+
+const CLEAN_SRC = { 'a.cpp': 'void f() {}\n' };
+
+test('a decls dir with an overlay and a game sizeof gives no finding and exit 0', () => {
+  const r = runDecls({ ...CLEAN_SRC, 'm.cpp': '#define PLUGIN_MAP_MIGRATED 1\n' }, {
+    'raw.h': [
+      'struct RawArray { int a; };',
+      'RawArray* f(void* p) { return reinterpret_cast<RawArray*>(p); }',
+      'size_t n = sizeof(SDK::FCrItem);',
+    ].join('\n'),
+  }, { mode: 'enforce' });
+  assert.equal(r.code, EXIT_OK);
+  assert.deepEqual(r.json.findings, []);
+});
+
+test('a type declared only in a decls dir is a known receiver, a game receiver still reports', () => {
+  const src = { 'a.cpp': [
+    'void f(IPluginHooks* hooks, SDK::UCrHealth* game) {',
+    '  auto* a = hooks->Images;',
+    '  game->Images = nullptr;',
+    '}',
+  ].join('\n') };
+  const withDecl = runDecls(src, { 'hooks.h': 'struct IPluginHooks { void* Images; };\n' });
+  assert.deepEqual(withDecl.json.findings.map((x) => [x.kind, x.line]), [['member', 3]]);
+  const without = runDecls(src, { 'other.h': 'struct Unrelated {};\n' });
+  assert.deepEqual(without.json.findings.map((x) => [x.kind, x.line]), [['suspect', 2], ['member', 3]]);
+});
+
+test('a decls file naming the migrated macro does not make the plugin migrated', () => {
+  const r = runDecls({ 'a.cpp': 'void f(SDK::UCrHealth* h) { h->CurrentHealth = 0; }\n' },
+    { 'macros.h': 'enum Flags { PLUGIN_MAP_MIGRATED = 1 };\n' });
+  assert.equal(r.json.migrated, false);
+  assert.equal(r.json.enforced, false);
+  assert.equal(r.json.findings.length, 1);
+  assert.equal(r.code, EXIT_OK);
+});
+
+test('a decls root under a skipped directory name is still read', () => {
+  const r = runDecls({ 'a.cpp': 'void f(IPluginHooks* h) { auto* a = h->Images; }\n' },
+    { 'hooks.h': 'struct IPluginHooks { void* Images; };\n' }, { parent: 'plugin-sdk' });
+  assert.deepEqual(r.json.findings, []);
+});
+
+test('a missing or empty decls dir is not an error', () => {
+  const f = fixture(CLEAN_SRC);
+  const empty = join(f.root, 'empty');
+  mkdirSync(empty);
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = () => true;
+  try {
+    assert.equal(main(['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--decls', empty, '--allow', f.allowFile]), EXIT_OK);
+  } finally {
+    process.stdout.write = write;
+    f.done();
+  }
+});

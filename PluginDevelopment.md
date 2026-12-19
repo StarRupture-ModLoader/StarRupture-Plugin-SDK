@@ -1462,9 +1462,11 @@ UMG, GameplayAbilities, MassEntity and so on) are not flagged; every other packa
 
 Run it from the plugin's repository:
 
-    node <PluginSDK>/tools/rule3-check.mjs --plugin <Name> --sdk <Game-SDK>/Client/SDK --source <plugin dir>
+    node <PluginSDK>/tools/rule3-check.mjs --plugin <Name> --sdk <Game-SDK>/Client/SDK --source <plugin dir> [--decls <Plugin SDK include dir>]
 
 A plugin that imports `tools\Rule3Check.targets` from its `Shared.props` runs it before compile.
+The build also reads the Plugin SDK include dir for type declarations only (`--decls`); findings come
+from the plugin's own sources.
 `--mode` is `auto` (default), `enforce` or `report`: in `auto` the findings are warnings until the
 plugin defines `PLUGIN_MAP_MIGRATED`, then they fail the build. `--json <file>` writes the result.
 Output lines use the MSBuild error format. Exit codes: 0 pass, 3 findings under enforce, 2 bad usage.
