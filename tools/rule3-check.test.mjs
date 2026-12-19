@@ -18,6 +18,7 @@ const CHIMERA = [
   member('UCrHealth*', 'Owner', 0x60),
   member('bool', 'bGameOnlyBitfield', 0x64),
   member('void*', 'Images', 0x68),
+  member('int32', 'SocketList', 0x78),
   member('void*', 'PayloadData', 0x70),
   member('int32', 'Revision', 0x50),
   member('bool', 'bGameOnlyFlag', 0x44),
@@ -42,6 +43,12 @@ const ENGINE = [
   member('bool', 'bGameOnlyFlag', 0x104), // same name on an engine class: not a suspect
   member('bool', 'bIsCrouched', 0x10c),
   member('UObject*', 'Owner', 0x108),
+  '};',
+  '',
+  'class UEngineMultiBase final : public UObject, public IEngineInterfaceA, public IEngineInterfaceB',
+  '{',
+  'public:',
+  member('int32', 'SocketList', 0x20),
   '};',
   '',
 ].join('\n');
@@ -1168,4 +1175,19 @@ test('mentioning SR_SIZE does not excuse a sizeof or a stride in a file that nev
     'c.cpp': 'void k(SDK::TArray<SDK::FCrItem>& arr) { auto p = PluginMap::ElementAt(arr, 0, Other_Size); }\n',
   });
   assert.deepEqual(kinds(r).sort(), ['sizeof', 'sizeof', 'stride', 'stride']);
+});
+
+test('a self-referential namespace alias does not recurse forever', () => {
+  const r = run({ 'a.cpp': [
+    'void f() {',
+    '  using Params = SDK::Params::Some_Function;',
+    '  Params p{};',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings, []);
+});
+
+test('a class that lists interface bases after its first base is indexed', () => {
+  const r = run({ 'a.cpp': 'int f(SDK::UEngineMultiBase* mesh) { return mesh->SocketList; }\n' });
+  assert.deepEqual(r.findings, []);
 });

@@ -217,7 +217,7 @@ const isNumber = (t) => t !== undefined && /^\d/.test(t);
 
 // ---- the Game-SDK index --------------------------------------------------
 
-const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*(?:public\s+)?(?:class\s+|struct\s+)?([\w:]+))?\s*$/;
+const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*(?:public\s+)?(?:class\s+|struct\s+)?([\w:]+)(?:\s*,\s*(?:public\s+)?(?:class\s+|struct\s+)?[\w:]+)*)?\s*$/;
 const MEMBER_LINE = /^\t(\S.*?)\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/;
 const MEMBER_NAME = /^\t\S.*?\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/gm;
 const METHOD_LINE = /^\t(?:static\s+|virtual\s+)*(\S.*?)\s+(\w+)\s*\(.*\)\s*(?:const\s*)?(?:;|override;|$)/;
@@ -679,9 +679,9 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
           if (scopes[k].aliases.has(aliasName)) { alias = scopes[k].aliases.get(aliasName); break; }
         }
         alias ??= ctx.aliases.get(aliasName);
-        if (!alias) continue;
+        if (!alias || seen.has(aliasName)) continue;
         const { aliasOwner, ...aliasType } = alias;
-        const base = resolveType(aliasType, seen, aliasOwner ?? owner);
+        const base = resolveType(aliasType, new Set(seen).add(aliasName), aliasOwner ?? owner);
         const baseKey = base?.localKey ?? base?.qualifiedName ?? base?.n;
         const nestedKey = baseKey ? `${baseKey}::${parts.slice(split).join('::')}` : null;
         if (nestedKey && ctx.localTypesQualified.has(nestedKey)) return { ...t, localKey: nestedKey };
