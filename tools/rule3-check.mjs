@@ -902,7 +902,8 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
         else unresolved++;
         return null;
       }
-      if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+      // A named type that is not in the game index cannot own a game member.
+      if (!call && (recv.n === 'auto' || BUILTIN_TYPES.has(recv.n)) && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
       else unresolved++;
       return null;
     }

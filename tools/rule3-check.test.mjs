@@ -511,7 +511,7 @@ test('a scoped alias shadows its outer alias without treating the game type as l
 test('conflicting and unresolved receiver types remain suspect instead of being treated as local', () => {
   const r = run({
     'a.cpp': 'SDK::UCrHealth* disputed;\n',
-    'b.cpp': 'LocalRecord* disputed;\nUnknownRecord* unresolved;\n',
+    'b.cpp': 'LocalRecord* disputed;\nauto* unresolved = Unknown();\n',
     'c.cpp': [
       'struct LocalRecord { float CurrentHealth; };',
       'void f() { float a = disputed->CurrentHealth; float b = unresolved->CurrentHealth; }',
@@ -1209,4 +1209,29 @@ test('a specialization is still registered under its own name for the overlay ch
     'Layout<int>* f(void* p) { return reinterpret_cast<Layout*>(p); }',
   ].join('\n') });
   assert.deepEqual(kinds(r), ['overlay']);
+});
+
+test('a member read on a named type that is not a game type is not a suspect', () => {
+  const r = run({ 'a.cpp': [
+    'void f(IPluginHooks* hooks, PluginDrawStyle style) {',
+    '  auto* a = hooks->Images;',
+    '  bool b = style.bPersistent;',
+    '  auto* c = hooks->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings, []);
+});
+
+test('the same member name still reports on a game receiver and on an untyped one', () => {
+  const r = run({ 'a.cpp': [
+    'void f(IPluginHooks* hooks, SDK::UCrHealth* game, void* raw) {',
+    '  auto* a = hooks->CurrentHealth;',
+    '  float b = game->CurrentHealth;',
+    '  float c = raw->CurrentHealth;',
+    '  auto* d = Unknown();',
+    '  float e = d->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member', 'suspect', 'suspect']);
+  assert.deepEqual(r.findings.map((f) => f.line), [3, 4, 6]);
 });
