@@ -1250,7 +1250,7 @@ test('the same member name reports on a game receiver, a void pointer and an unf
   assert.deepEqual(r.findings.map((f) => f.line), [3, 4, 6]);
 });
 
-test('a member read on a template parameter is not a suspect', () => {
+test('a member read on a template parameter stays a suspect when no local type has that member', () => {
   const r = run({ 'a.h': [
     'template <typename T> float Read(T* p) { return p->CurrentHealth; }',
     'template <class T, typename... Rest> struct Holder {',
@@ -1260,8 +1260,23 @@ test('a member read on a template parameter is not a suspect', () => {
     '};',
     'float Outside(Unknown* p) { return p->CurrentHealth; }',
   ].join('\n') });
-  assert.deepEqual(kinds(r), ['suspect']);
-  assert.deepEqual(r.findings.map((f) => f.line), [7]);
+  assert.deepEqual(kinds(r), ['suspect', 'suspect', 'suspect', 'suspect']);
+  assert.deepEqual(r.findings.map((f) => f.line), [1, 4, 5, 7]);
+});
+
+test('a template parameter read is silent only when a plugin type declares that member', () => {
+  const r = run({ 'a.h': [
+    'struct Local { float CurrentHealth; };',
+    'template <typename T> float Read(T* p) { return p->CurrentHealth; }',
+    'float Outside(Unknown* p) { return p->CurrentHealth; }',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((f) => [f.kind, f.line]), [['suspect', 3]]);
+});
+
+test('a template parameter read is silent when a decls type declares that member', () => {
+  const src = { 'a.h': 'template <typename T> float Read(T* p) { return p->CurrentHealth; }\n' };
+  assert.deepEqual(runDecls(src, { 'h.h': 'struct Health { float CurrentHealth; };\n' }).json.findings, []);
+  assert.deepEqual(runDecls(src, { 'h.h': 'struct Health { float Other; };\n' }).json.findings.map((f) => f.kind), ['suspect']);
 });
 
 test('a source root given directly is scanned even when its own name is a skipped directory name', () => {
@@ -1339,7 +1354,7 @@ test('a decls root under a skipped directory name is still read', () => {
   assert.deepEqual(r.json.findings, []);
 });
 
-test('a missing or empty decls dir is not an error', () => {
+test('an empty decls dir is not an error', () => {
   const f = fixture(CLEAN_SRC);
   const empty = join(f.root, 'empty');
   mkdirSync(empty);
@@ -1351,4 +1366,63 @@ test('a missing or empty decls dir is not an error', () => {
     process.stdout.write = write;
     f.done();
   }
+});
+
+test('a missing decls dir is a usage error like a missing source dir', () => {
+  const f = fixture(CLEAN_SRC);
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = () => true;
+  try {
+    assert.equal(main(['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--decls', join(f.root, 'nope'), '--allow', f.allowFile]), EXIT_USAGE);
+  } finally {
+    process.stderr.write = write;
+    f.done();
+  }
+});
+
+test('a decls type never replaces or ambiguates a plugin type of the same name', () => {
+  const src = { 'a.cpp': [
+    'struct Entry { SDK::UCrHealth* h; };',
+    'void f(Entry& e) { e.h->CurrentHealth = 0; }',
+  ].join('\n') };
+  const r = runDecls(src, { 'e.h': 'namespace X { struct Entry {}; }\nstruct Entry { int other; };\n' });
+  assert.deepEqual(r.json.findings.map((x) => [x.kind, x.line]), [['member', 2]]);
+});
+
+test('a decls type of the same name does not add members to a plugin type', () => {
+  const src = { 'a.cpp': [
+    'struct Entry { int mine; };',
+    'void f(Entry& e, SDK::UCrHealth* g) { auto* a = e.CurrentHealth; }',
+  ].join('\n') };
+  const withDecl = runDecls(src, { 'e.h': 'struct Entry { float CurrentHealth; };\n' });
+  const without = runDecls(src, { 'e.h': 'struct Other {};\n' });
+  assert.deepEqual(without.json.findings.map((x) => [x.kind, x.line]), [['suspect', 2]]);
+  assert.deepEqual(withDecl.json.findings.map((x) => [x.kind, x.line]), [['suspect', 2]]);
+});
+
+test('a cast to a decls-only struct in plugin code is not an overlay', () => {
+  const src = { 'a.cpp': 'Vertex* f(char* p) { return reinterpret_cast<Vertex*>(p); }\n' };
+  assert.deepEqual(runDecls(src, { 'v.h': 'struct Vertex { float x; };\n' }).json.findings, []);
+  const own = runDecls({ 'a.cpp': 'struct Vertex { float x; };\n' + src['a.cpp'] }, { 'v.h': 'struct Vertex { float x; };\n' });
+  assert.deepEqual(own.json.findings.map((x) => x.kind), ['overlay']);
+});
+
+test('a decls alias or size check never changes what a plugin declares', () => {
+  const src = { 'a.cpp': [
+    'using Handle = SDK::UCrHealth*;',
+    'size_t n = sizeof(SDK::FCrItem);',
+    'void f(Handle h) { h->CurrentHealth = 0; }',
+  ].join('\n') };
+  const r = runDecls(src, { 'h.h': 'using Handle = int;\n#define SR_SIZE_CHECK(Class)\nSR_SIZE_CHECK(FCrItem)\n' });
+  assert.deepEqual(r.json.findings.map((x) => [x.kind, x.line]), [['sizeof', 2], ['member', 3]]);
+});
+
+test('a hard address in extra parentheses after a named cast is reported', () => {
+  const r = run({ 'a.cpp': [
+    'auto* a = reinterpret_cast<void*>((0x7FF612345678));',
+    'auto* b = reinterpret_cast<void*>(((0x7FF612345678)));',
+    'auto c = static_cast<uint64_t>((0xDEADBEEF));',
+    'auto* d = reinterpret_cast<void*>((Compute(0x12345678)));',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => [x.kind, x.line]), [['offset', 1], ['offset', 2], ['offset', 3]]);
 });

@@ -1449,7 +1449,7 @@ see this, so the tool reads the plugin's sources against the Game-SDK headers an
 | Kind | What it flags |
 |------|---------------|
 | `member` | `->m` or `.m` where `m` is declared on a game class or struct (looked up through the base classes) |
-| `suspect` | the same on a receiver the scan could not type, when `m` is declared only on game classes. Not typed: an `auto` it could not follow, a `void*`, or a type name the scan never sees declared. A receiver of a type declared in the scanned sources (your own structs) or a template parameter is not a suspect. |
+| `suspect` | the same on a receiver the scan could not type, when `m` is declared only on game classes. Not typed: an `auto` it could not follow, a `void*`, or a type name the scan never sees declared. A receiver of a type declared in the scanned sources (your own structs or the `--decls` headers) is checked against that type's own members instead. A template parameter stays a suspect unless one of those types also declares `m`. |
 | `sizeof` | `sizeof`, `alignof` or `offsetof` of a game type |
 | `stride` | `TArray`, `TSet`, `TMap` or `TSparseArray` of a game struct held by value |
 | `byvalue` | a game struct held, copied or passed by value |
