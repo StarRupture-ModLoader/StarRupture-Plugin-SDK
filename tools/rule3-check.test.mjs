@@ -1191,3 +1191,22 @@ test('a class that lists interface bases after its first base is indexed', () =>
   const r = run({ 'a.cpp': 'int f(SDK::UEngineMultiBase* mesh) { return mesh->SocketList; }\n' });
   assert.deepEqual(r.findings, []);
 });
+
+test('template arguments of a specialization are not declared plugin types', () => {
+  const r = run({ 'a.cpp': [
+    'template <typename T, typename U> struct Pair {};',
+    'template <typename T> struct Pair<T, char> { T first; };',
+    'const char* f(const void* p) { return reinterpret_cast<const char*>(p); }',
+    'char* g(void* p) { return reinterpret_cast<char*>(p); }',
+  ].join('\n') });
+  assert.deepEqual(r.findings, []);
+});
+
+test('a specialization is still registered under its own name for the overlay check', () => {
+  const r = run({ 'a.cpp': [
+    'template <typename T> struct Layout {};',
+    'template <> struct Layout<int> { int a; };',
+    'Layout<int>* f(void* p) { return reinterpret_cast<Layout*>(p); }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['overlay']);
+});

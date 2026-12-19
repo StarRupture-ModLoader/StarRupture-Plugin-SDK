@@ -1470,7 +1470,9 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       if (T[end] === '{') {
       const preBase = T.slice(i + 1, end);
       const colon = preBase.indexOf(':');
-      const nameParts = (colon >= 0 ? preBase.slice(0, colon) : preBase).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
+      const head = colon >= 0 ? preBase.slice(0, colon) : preBase;
+      const specialization = head.indexOf('<'); // template arguments are not the name: struct Gen<T, char> {
+      const nameParts = (specialization >= 0 ? head.slice(0, specialization) : head).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
       const name = nameParts.at(-1) ?? T[i + 1];
       const qualifiedName = qualifiedLocalName(name);
       let qualified = ctx.localTypesQualified.get(qualifiedName);
