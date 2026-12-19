@@ -511,7 +511,7 @@ test('a scoped alias shadows its outer alias without treating the game type as l
 test('conflicting and unresolved receiver types remain suspect instead of being treated as local', () => {
   const r = run({
     'a.cpp': 'SDK::UCrHealth* disputed;\n',
-    'b.cpp': 'LocalRecord* disputed;\nauto* unresolved = Unknown();\n',
+    'b.cpp': 'LocalRecord* disputed;\nUnknownRecord* unresolved;\n',
     'c.cpp': [
       'struct LocalRecord { float CurrentHealth; };',
       'void f() { float a = disputed->CurrentHealth; float b = unresolved->CurrentHealth; }',
@@ -1211,27 +1211,55 @@ test('a specialization is still registered under its own name for the overlay ch
   assert.deepEqual(kinds(r), ['overlay']);
 });
 
-test('a member read on a named type that is not a game type is not a suspect', () => {
-  const r = run({ 'a.cpp': [
-    'void f(IPluginHooks* hooks, PluginDrawStyle style) {',
-    '  auto* a = hooks->Images;',
-    '  bool b = style.bPersistent;',
-    '  auto* c = hooks->CurrentHealth;',
-    '}',
-  ].join('\n') });
+test('a member read on a type declared in the scanned sources is not a suspect', () => {
+  const r = run({
+    'types.h': 'struct IPluginHooks { void* Images; };\nstruct PluginDrawStyle { bool bPersistent; };\n',
+    'a.cpp': [
+      'void f(IPluginHooks* hooks, PluginDrawStyle style) {',
+      '  auto* a = hooks->Images;',
+      '  bool b = style.bPersistent;',
+      '}',
+    ].join('\n'),
+  });
   assert.deepEqual(r.findings, []);
 });
 
-test('the same member name still reports on a game receiver and on an untyped one', () => {
+test('a member read on an undeclared type name stays suspect', () => {
   const r = run({ 'a.cpp': [
-    'void f(IPluginHooks* hooks, SDK::UCrHealth* game, void* raw) {',
-    '  auto* a = hooks->CurrentHealth;',
-    '  float b = game->CurrentHealth;',
-    '  float c = raw->CurrentHealth;',
-    '  auto* d = Unknown();',
-    '  float e = d->CurrentHealth;',
+    'void f(IPluginHooks* hooks) {',
+    '  auto* a = hooks->Images;',
     '}',
   ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect']);
+});
+
+test('the same member name reports on a game receiver, a void pointer and an unfollowed auto', () => {
+  const r = run({
+    'types.h': 'struct IPluginHooks { void* Images; };\n',
+    'a.cpp': [
+      'void f(IPluginHooks* hooks, SDK::UCrHealth* game, void* raw) {',
+      '  auto* a = hooks->Images;',
+      '  float b = game->CurrentHealth;',
+      '  float c = raw->CurrentHealth;',
+      '  auto* d = Unknown();',
+      '  float e = d->CurrentHealth;',
+      '}',
+    ].join('\n'),
+  });
   assert.deepEqual(kinds(r), ['member', 'suspect', 'suspect']);
   assert.deepEqual(r.findings.map((f) => f.line), [3, 4, 6]);
+});
+
+test('a member read on a template parameter is not a suspect', () => {
+  const r = run({ 'a.h': [
+    'template <typename T> float Read(T* p) { return p->CurrentHealth; }',
+    'template <class T, typename... Rest> struct Holder {',
+    '  T* ptr;',
+    '  float Get() { return ptr->CurrentHealth; }',
+    '  template <typename U> float Other(U& u) { return u.CurrentHealth; }',
+    '};',
+    'float Outside(Unknown* p) { return p->CurrentHealth; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect']);
+  assert.deepEqual(r.findings.map((f) => f.line), [7]);
 });

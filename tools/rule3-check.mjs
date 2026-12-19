@@ -438,6 +438,32 @@ function matchClose(T) {
   return m;
 }
 
+// The template parameter names of each `template <...>` and the tokens of the declaration they govern.
+function templateParameterRanges(T, close) {
+  const ranges = [];
+  for (let i = 0; i < T.length; i++) {
+    if (T[i] !== 'template' || T[i + 1] !== '<') continue;
+    const names = new Set();
+    let depth = 0;
+    let p = i + 1;
+    for (; p < T.length; p++) {
+      if (T[p] === '<') depth++;
+      else if (T[p] === '>' && --depth === 0) break;
+      else if ((T[p] === '(' || T[p] === '[' || T[p] === '{') && close[p] >= 0) p = close[p];
+      else if (depth === 1 && (T[p] === 'typename' || T[p] === 'class')) {
+        let n = p + 1;
+        if (T[n] === '...') n++;
+        if (isName(T[n]) && [',', '=', '>'].includes(T[n + 1])) names.add(T[n]);
+      }
+    }
+    let end = p + 1;
+    while (end < T.length && T[end] !== ';' && T[end] !== '{') end = (T[end] === '(' || T[end] === '[') && close[end] >= 0 ? close[end] + 1 : end + 1;
+    if (T[end] === '{' && close[end] >= 0) end = close[end];
+    if (names.size) ranges.push({ start: i, end, names });
+  }
+  return ranges;
+}
+
 function prepareFile(code, operationStats = null) {
   const { text: T, line: L } = tokenize(code);
   const close = matchClose(T);
@@ -631,6 +657,12 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
   const lambdaParameterTypes = new Map();
   let lastParen = null;
   let unresolved = 0;
+
+  let templateRanges = null;
+  const isTemplateParam = (name, idx) => {
+    templateRanges ??= templateParameterRanges(T, close);
+    return templateRanges.some((r) => idx > r.start && idx < r.end && r.names.has(name));
+  };
 
   const qualifiedLocalName = (name) => [
     ...(scopes.at(-1).classKey ?? scopes.at(-1).namespaceKey ?? '').split('::').filter(Boolean),
@@ -902,8 +934,8 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
         else unresolved++;
         return null;
       }
-      // A named type that is not in the game index cannot own a game member.
-      if (!call && (recv.n === 'auto' || BUILTIN_TYPES.has(recv.n)) && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+      // A template parameter stands for whatever the caller passes, so a name match says nothing.
+      if (!call && !isTemplateParam(recv.n, idx) && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
       else unresolved++;
       return null;
     }
