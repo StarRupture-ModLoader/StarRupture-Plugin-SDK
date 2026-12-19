@@ -32,11 +32,14 @@
 // each receiver from declarations in scope, member types, method return types,
 // casts, `auto` initialisers and range-for, and follows the chain.
 //
-// Limits (a source scan, not a compiler): macros are not expanded, an `auto`
-// from a function it cannot see is untyped, templates are not instantiated. An
-// untyped receiver is only caught by the `suspect` rule (name declared only on
-// game classes). The hex-arithmetic rule is a heuristic keyed on pointer-ish
-// statements. Per-site exceptions go in the allow-list with a reason.
+// Limits (a source scan, not a compiler): macros are not expanded and templates
+// are not instantiated. The scan follows source-declared local members,
+// comma-declared fields, using / typedef and namespace aliases, standard smart
+// pointers, and selected standard containers, iterators, factories and range
+// loops. Unsupported or conflicting types remain unresolved; the `suspect` rule
+// catches names declared only on game classes. Hex arithmetic remains a
+// pointer-context heuristic. Per-site exceptions go in the allow-list with a
+// reason.
 //
 // --mode: enforce fails on any finding; report prints and passes; auto (default)
 // enforces when the plugin's sources set PLUGIN_MAP_MIGRATED, else reports.
@@ -57,15 +60,43 @@ const SKIP_DIRS = new Set(['.git', 'build', 'obj', 'x64', 'node_modules', 'StarR
 const NOT_NAMES = new Set(['return', 'new', 'delete', 'if', 'else', 'for', 'while', 'switch', 'case', 'const', 'static', 'constexpr', 'auto', 'sizeof', 'alignof', 'offsetof', 'typedef', 'using', 'operator', 'throw', 'do', 'goto', 'break', 'continue', 'template', 'typename', 'class', 'struct', 'enum', 'union', 'namespace', 'public', 'private', 'protected', 'virtual', 'override', 'final', 'noexcept', 'this', 'true', 'false', 'nullptr', 'default', 'volatile', 'inline', 'mutable', 'extern', 'friend', 'explicit', 'else', 'and', 'or', 'not', 'co_return', 'co_await', 'decltype']);
 const QUAL = new Set(['const', 'static', 'constexpr', 'volatile', 'inline', 'mutable', 'struct', 'class', 'enum', 'typename', 'extern', 'thread_local', 'register']);
 // Pointer-like wrappers that name the type they hold.
-const UNWRAP = new Set(['TObjectPtr', 'TWeakObjectPtr', 'TSharedPtr', 'TUniquePtr', 'TSharedRef', 'TLazyObjectPtr', 'TStrongObjectPtr', 'TNonNullPtr']);
-const CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray', 'TMap']);
-const ELEMENT_CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray']);
+const SMART_POINTERS = new Set(['shared_ptr', 'unique_ptr']);
+const VALUE_WRAPPERS = new Set(['optional']);
+const UNWRAP = new Set(['TObjectPtr', 'TWeakObjectPtr', 'TSharedPtr', 'TUniquePtr', 'TSharedRef', 'TLazyObjectPtr', 'TStrongObjectPtr', 'TNonNullPtr', ...SMART_POINTERS]);
+const SEQUENCE_CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray', 'vector', 'deque', 'list', 'array', 'span', 'forward_list']);
+const MAP_CONTAINERS = new Set(['TMap', 'map', 'unordered_map', 'multimap', 'unordered_multimap']);
+const CONTAINERS = new Set([...SEQUENCE_CONTAINERS, ...MAP_CONTAINERS, 'unordered_set', 'set', 'multiset', 'unordered_multiset']);
+const ELEMENT_CONTAINERS = new Set(['TArray', 'TSet', 'TSparseArray', 'vector', 'deque', 'list', 'array', 'span', 'forward_list', 'unordered_set', 'set', 'multiset', 'unordered_multiset']);
+const PAIR_TYPES = new Set(['pair']);
+const BUILTIN_TYPES = new Set(['bool', 'char', 'char8_t', 'char16_t', 'char32_t', 'double', 'float', 'int', 'long', 'short', 'signed', 'unsigned', 'void', 'wchar_t', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'int8_t', 'int16_t', 'int32_t', 'int64_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t', 'size_t', 'ptrdiff_t']);
 const CASTS = new Set(['static_cast', 'reinterpret_cast', 'const_cast', 'dynamic_cast']);
+// A method declarator is followed immediately by one of these suffixes. Check
+// only that token; searching to a later semicolon misclassifies comma calls.
+const DECLARATION_TAIL_START = new Set([
+  '{', ';', ':', '->', 'const', 'volatile', '&', '&&', 'noexcept', 'throw', 'try', 'override', 'final', 'requires', '[',
+]);
+const EXPRESSION_PREFIX_TOKENS = new Set([
+  '=', 'return', 'co_return', 'throw', 'case', '?', '+', '-', '/', '%', '||', '&&', '!', '~', 'co_await', 'delete', 'new',
+]);
 // `Name<T>(...)` that returns a T.
-const GENERIC_RETURNS = new Set(['Cast', 'CastChecked', 'FindObject', 'FindObjectFast', 'FindObjectImpl', 'GetDefaultObjImpl', 'GetObjectOfClass']);
-const WRAPPER_NAMES = new Set([...UNWRAP, ...CONTAINERS, 'TSubclassOf', 'PluginField', 'auto']);
+const GENERIC_RETURNS = new Set(['Cast', 'CastChecked', 'FindObject', 'FindObjectFast', 'FindObjectImpl', 'GetDefaultObjImpl', 'GetObjectOfClass', 'make_shared', 'make_unique', ...SMART_POINTERS]);
+const ITERATOR_ALGORITHMS = new Set(['find', 'find_if', 'find_if_not', 'lower_bound', 'upper_bound', 'min_element', 'max_element']);
+const ITERATOR_LAMBDA_ELEMENT_PARAMS = new Map([
+  ['find_if', [0]], ['find_if_not', [0]], ['lower_bound', [0]], ['upper_bound', [0]],
+  ['min_element', [0, 1]], ['max_element', [0, 1]],
+]);
+const WRAPPER_NAMES = new Set([...UNWRAP, ...VALUE_WRAPPERS, ...CONTAINERS, ...PAIR_TYPES, 'std_iterator', 'TSubclassOf', 'PluginField', 'auto']);
 const POINTERISH = new Set(['reinterpret_cast', 'uintptr_t', 'intptr_t', 'GetModuleHandleA', 'GetModuleHandleW', 'GetModuleHandle', 'DWORD64', 'SIZE_T']);
 const POINTER_TYPES = new Set(['uint8_t', 'uint8', 'char', 'byte', 'BYTE', 'void', 'uintptr_t', 'intptr_t']);
+const POINTER_SIZED_INTEGERS = new Set(['uintptr_t', 'intptr_t', 'std::uintptr_t', 'std::intptr_t', 'size_t', 'std::size_t', 'ptrdiff_t', 'std::ptrdiff_t', 'UINT_PTR', 'INT_PTR', 'ULONG_PTR', 'LONG_PTR', 'DWORD_PTR', 'SIZE_T', 'SSIZE_T', 'UPTRINT', 'PTRINT']);
+const INTEGER_BITS = new Map([
+  ['bool', 1], ['char', 8], ['int8', 8], ['uint8', 8], ['int8_t', 8], ['uint8_t', 8], ['BYTE', 8],
+  ['short', 16], ['int16', 16], ['uint16', 16], ['int16_t', 16], ['uint16_t', 16], ['WORD', 16],
+  ['int', 32], ['signed', 32], ['unsigned', 32], ['long', 32], ['unsigned long', 32], ['signed long', 32], ['short int', 16], ['unsigned short', 16],
+  ['int32', 32], ['uint32', 32], ['int32_t', 32], ['uint32_t', 32], ['DWORD', 32], ['LONG', 32], ['ULONG', 32],
+  ['long long', 64], ['signed long long', 64], ['unsigned long long', 64], ['__int64', 64], ['unsigned __int64', 64],
+  ['int64', 64], ['uint64', 64], ['int64_t', 64], ['uint64_t', 64], ['DWORD64', 64], ['LONG64', 64], ['ULONG64', 64],
+]);
 
 // ---- source text ---------------------------------------------------------
 
@@ -81,11 +112,25 @@ export function stripNonCode(src) {
     if (c === '\n') { out += c; i++; lineStart = true; continue; }
     if (lineStart && (c === ' ' || c === '\t' || c === '\r')) { out += c; i++; continue; }
     if (lineStart && c === '#') {
-      // A preprocessor line, with its backslash continuations.
-      while (i < n) {
-        if (src[i] === '\n') { if (src[i - 1] === '\\' || (src[i - 1] === '\r' && src[i - 2] === '\\')) { out += '\n'; i++; continue; } break; }
-        out += ' '; i++;
+      // Keep macro replacement text so checker rules can inspect declarations in it.
+      let end = i;
+      while (end < n) {
+        const newline = src.indexOf('\n', end);
+        if (newline < 0) { end = n; break; }
+        const continued = src[newline - 1] === '\\' || (src[newline - 1] === '\r' && src[newline - 2] === '\\');
+        end = newline + 1;
+        if (!continued) break;
       }
+      const directive = src.slice(i, end);
+      const define = /^[ \t]*#[ \t]*define[ \t]+[A-Za-z_]\w*(?:\([^\r\n)]*\))?[ \t]*/.exec(directive);
+      if (define) {
+        const replacement = ' '.repeat(define[0].length) + directive.slice(define[0].length);
+        out += stripNonCode(replacement);
+      } else {
+        out += directive.replace(/[^\n]/g, ' ');
+      }
+      i = end;
+      lineStart = i === 0 || src[i - 1] === '\n';
       continue;
     }
     lineStart = false;
@@ -135,6 +180,39 @@ export function tokenize(code) {
 
 const isIdent = (t) => t !== undefined && /^[A-Za-z_]/.test(t);
 const isName = (t) => isIdent(t) && !NOT_NAMES.has(t);
+
+function qualifiedOwnerBefore(T, methodIndex, start, operationStats = null) {
+  // Walk only the owner's qualifier chain, stopping at the current statement;
+  // a template-id is balanced as one qualifier component.
+  if (T[methodIndex - 1] !== '::') return null;
+  const ownerPartsReversed = [];
+  let k = methodIndex - 2;
+  while (k >= start) {
+    if (operationStats) operationStats.qualifiedNameVisits = (operationStats.qualifiedNameVisits ?? 0) + 1;
+    if (T[k] === '>') {
+      let depth = 1;
+      k--;
+      while (k >= start && depth) {
+        if (operationStats)
+          operationStats.qualifiedNameVisits = (operationStats.qualifiedNameVisits ?? 0) + 1;
+        if (T[k] === '>') depth++;
+        else if (T[k] === '<') depth--;
+        k--;
+      }
+      if (k >= start && isName(T[k])) { ownerPartsReversed.push(T[k]); k--; }
+      else break;
+    } else if (isName(T[k])) {
+      ownerPartsReversed.push(T[k]);
+      k--;
+    } else break;
+    if (T[k] === '::') k--;
+    else break;
+  }
+  if (!ownerPartsReversed.length) return null;
+  return { owner: ownerPartsReversed.reverse().join('::'), start: k + 1 };
+}
+
+const isDeclarationTailStart = (T, after) => DECLARATION_TAIL_START.has(T[after]);
 const isNumber = (t) => t !== undefined && /^\d/.test(t);
 
 // ---- the Game-SDK index --------------------------------------------------
@@ -213,18 +291,39 @@ function parseType(T, i, depth = 0) {
   let p = i;
   while (QUAL.has(T[p])) p++;
   if (!isIdent(T[p]) || (NOT_NAMES.has(T[p]) && T[p] !== 'auto')) return null;
-  let n = T[p++];
-  while (T[p] === '::' && isIdent(T[p + 1])) { n = T[p + 1]; p += 2; }
+  const names = [T[p++]];
+  while (T[p] === '::' && isIdent(T[p + 1])) { names.push(T[p + 1]); p += 2; }
+  let n = names[names.length - 1];
   let a = [];
-  if (T[p] === '<' && (CONTAINERS.has(n) || UNWRAP.has(n) || n === 'TSubclassOf' || n === 'PluginField') && depth < 6) {
-    const r = parseTypeArgs(T, p, depth);
-    if (!r) return null;
-    a = r.args;
-    p = r.next;
+  if (T[p] === '<' && (CONTAINERS.has(n) || UNWRAP.has(n) || VALUE_WRAPPERS.has(n) || PAIR_TYPES.has(n) || n === 'TSubclassOf' || n === 'PluginField') && depth < 6) {
+    if (n === 'array' || n === 'span') {
+      const element = parseType(T, p + 1, depth + 1);
+      if (!element) return null;
+      a = [element.type];
+      p = element.next;
+      if (T[p] === ',') {
+        p++;
+        while (p < T.length && T[p] !== '>') p++;
+      }
+      if (T[p] !== '>') return null;
+      p++;
+    } else {
+      const r = parseTypeArgs(T, p, depth);
+      if (!r) return null;
+      a = r.args;
+      p = r.next;
+    }
+  }
+  if (T[p] === '::' && ['iterator', 'const_iterator', 'reverse_iterator', 'const_reverse_iterator'].includes(T[p + 1])) {
+    if (MAP_CONTAINERS.has(n) && a.length >= 2) a = [{ n: 'pair', a: [a[0], a[1]], ind: false }];
+    else if (ELEMENT_CONTAINERS.has(n) && a.length) a = [a[0]];
+    else return null;
+    n = 'std_iterator';
+    p += 2;
   }
   let ind = false;
   while (T[p] === '*' || T[p] === '&' || T[p] === 'const' || T[p] === '&&') { if (T[p] !== 'const') ind = true; p++; }
-  return { type: { n, a, ind }, next: p };
+  return { type: { n, a, ind, ...(names.length > 1 ? { qualifiedName: names.join('::') } : {}) }, next: p };
 }
 
 // tokens[p] is `<`; returns the parsed arguments and the index after `>`.
@@ -249,13 +348,19 @@ function unwrap(t) {
   return t ?? null;
 }
 
+function valueType(t) {
+  if (!t) return null;
+  if (SMART_POINTERS.has(t.n) && t.a.length) return { ...t.a[0], ind: true, smart: true };
+  return unwrap(t);
+}
+
 const textTypeCache = new Map();
 function typeFromText(text) {
   if (textTypeCache.has(text)) return textTypeCache.get(text);
   const code = text.replace(/\b(class|struct|enum)\b/g, ' ');
   const { text: T } = tokenize(code);
   const r = parseType(T, 0);
-  const t = r ? unwrap(r.type) : null;
+  const t = r ? valueType(r.type) : null;
   textTypeCache.set(text, t);
   return t;
 }
@@ -270,16 +375,20 @@ class Context {
     this.memberCache = new Map();
     this.sizeChecked = new Set();
     this.liveSized = new Map(); // struct -> names of its SR_SIZE specs
-    this.localTypes = new Set(); // structs and classes the plugin declares itself
+    this.localTypes = new Map(); // explicitly declared plugin types and their known members
+    this.localTypesQualified = new Map(); // qualified source-declared types where their scope is known
     this.globals = new Map(); // name -> type | null (ambiguous)
     this.funcs = new Map();
+    this.aliases = new Map(); // file-scope aliases; conflicting declarations become unknown
     this.suspectNames = this.buildSuspects();
   }
 
   isEnginePkg(pkg) { return this.allow.enginePackages.has(pkg); }
   isGame(name) { const t = this.index.get(name); return !!t && !this.isEnginePkg(t.pkg); }
   isGameStruct(name) { const t = this.index.get(name); return !!t && t.kind === 'struct' && !this.isEnginePkg(t.pkg); }
-  known(t) { return !!t && (this.index.has(t.n) || WRAPPER_NAMES.has(t.n) || this.localTypes.has(t.n)); }
+  known(t) { return !!t && (this.index.has(t.n) || WRAPPER_NAMES.has(t.n) || this.localTypes.has(t.n) || (t.qualifiedName && this.localTypesQualified.has(t.qualifiedName))); }
+
+  localType(key) { return key?.includes('::') ? this.localTypesQualified.get(key) ?? null : this.localTypes.get(key) ?? null; }
 
   // The class that declares `member`, walking the bases.
   findMember(cls, member) {
@@ -329,6 +438,170 @@ function matchClose(T) {
   return m;
 }
 
+function prepareFile(code, operationStats = null) {
+  const { text: T, line: L } = tokenize(code);
+  const close = matchClose(T);
+  const count = T.length;
+  const stmtStart = new Int32Array(count);
+  const stmtEnd = new Int32Array(count);
+  const stmtInfo = new Map();
+  const uses = new Map();
+  const declNames = new Set();
+  const methodOwnerAt = new Array(count).fill(null);
+  const qualifiedMethodAt = new Array(count).fill(null);
+  const parenDepth = new Int32Array(count);
+  const braceDepth = new Int32Array(count);
+  const bracketDepth = new Int32Array(count);
+  const expressionPrefix = new Uint8Array(count);
+  const decltypeDelta = new Int32Array(count + 1);
+  let segment = 0;
+  let parens = 0, braces = 0, brackets = 0;
+  let hasExpressionPrefix = false;
+  for (let i = 0; i < count; i++) {
+    parenDepth[i] = parens;
+    braceDepth[i] = braces;
+    bracketDepth[i] = brackets;
+    expressionPrefix[i] = hasExpressionPrefix ? 1 : 0;
+    stmtStart[i] = segment;
+    let info = stmtInfo.get(segment);
+    if (!info) { info = { hasConst: false, pointerish: false, resolvedSize: new Set() }; stmtInfo.set(segment, info); }
+    if (T[i] === 'const' || T[i] === 'constexpr') info.hasConst = true;
+    if (POINTERISH.has(T[i]) || (POINTER_TYPES.has(T[i]) && T[i + 1] === '*') ||
+        (T[i] === '*' && T[i + 1] === '(' &&
+          (i === segment || (!isName(T[i - 1]) && T[i - 1] !== ')' && T[i - 1] !== ']')))) info.pointerish = true;
+    if (T[i] === 'resolvedSize' && T[i - 1] === '.' && isIdent(T[i - 2])) info.resolvedSize.add(T[i - 2]);
+    if (isIdent(T[i])) {
+      let positions = uses.get(T[i]);
+      if (!positions) { positions = []; uses.set(T[i], positions); }
+      positions.push(i);
+    }
+    if (T[i] === 'decltype' && T[i + 1] === '(' && close[i + 1] >= 0) {
+      const start = i + 2;
+      const end = close[i + 1];
+      if (start < end) { decltypeDelta[start]++; decltypeDelta[end]--; }
+    }
+    if (CONTAINERS.has(T[i]) && T[i + 1] === '<' && T[i - 1] !== '.' && T[i - 1] !== '->') {
+      const parsed = parseType(T, i);
+      if (parsed && CONTAINERS.has(parsed.type.n)) declNames.add(parsed.next);
+    }
+    if ([';', '{', '}'].includes(T[i])) {
+      for (let k = segment; k < i; k++) stmtEnd[k] = i;
+      stmtEnd[i] = i;
+      segment = i + 1;
+      hasExpressionPrefix = false;
+    }
+    if (EXPRESSION_PREFIX_TOKENS.has(T[i]))
+      hasExpressionPrefix = true;
+    if (T[i] === '(') parens++;
+    else if (T[i] === ')') parens--;
+    else if (T[i] === '{') braces++;
+    else if (T[i] === '}') braces--;
+    else if (T[i] === '[') brackets++;
+    else if (T[i] === ']') brackets--;
+  }
+  for (let k = segment; k < count; k++) { stmtStart[k] = segment; stmtEnd[k] = count; }
+  // This bounded prepass recognizes qualified method declarators once. Its
+  // header index is also used by scanFile, so both passes agree on which
+  // qualified names are declarations. Accepted owner ranges are applied in a
+  // single token sweep; each token is assigned at most once (O(tokens + ranges)).
+  const ownerStarts = new Map();
+  for (let i = 0; i < count; i++) {
+    if (operationStats) operationStats.ownerCandidateVisits = (operationStats.ownerCandidateVisits ?? 0) + 1;
+    if (!isName(T[i]) || T[i + 1] !== '(' || close[i + 1] < 0 || T[i - 1] !== '::') continue;
+    const ownerInfo = qualifiedOwnerBefore(T, i, stmtStart[i], operationStats);
+    if (!ownerInfo) continue;
+    const open = i + 1;
+    const start = stmtStart[ownerInfo.start];
+    const sameLevel = parenDepth[open] === parenDepth[start] &&
+      braceDepth[open] === braceDepth[start] && bracketDepth[open] === bracketDepth[start];
+    const after = close[open] + 1;
+    const end = stmtEnd[open];
+    if (operationStats) operationStats.declarationTailChecks = (operationStats.declarationTailChecks ?? 0) + 1;
+    const declarationTail = isDeclarationTailStart(T, after);
+    const constructorHeader = ownerInfo.owner.split('::').at(-1) === T[i] &&
+      (T[after] === '{' || T[after] === ':' || T[after] === 'try');
+    if (!sameLevel || expressionPrefix[i] || T[ownerInfo.start - 1] === ',' || !declarationTail ||
+        (ownerInfo.start === start && !constructorHeader)) continue;
+    const owner = ownerInfo.owner;
+    qualifiedMethodAt[i] = { owner, open, end };
+    if (!ownerStarts.has(start)) ownerStarts.set(start, []);
+    ownerStarts.get(start).push({ owner, end });
+    if (operationStats) operationStats.qualifiedMethodHeaders = (operationStats.qualifiedMethodHeaders ?? 0) + 1;
+  }
+  // The range-end stack is nested by source order, so popping expired entries
+  // and applying each opening event once avoids overlapping statement writes.
+  const activeOwners = [];
+  for (let i = 0; i < count; i++) {
+    while (activeOwners.length && activeOwners.at(-1).end < i) activeOwners.pop();
+    for (const candidate of ownerStarts.get(i) ?? []) activeOwners.push(candidate);
+    if (operationStats) operationStats.ownerSweepVisits = (operationStats.ownerSweepVisits ?? 0) + 1;
+    if (activeOwners.length) {
+      methodOwnerAt[i] = activeOwners.at(-1).owner;
+      if (operationStats) operationStats.ownerAssignments = (operationStats.ownerAssignments ?? 0) + 1;
+    }
+  }
+  const decltypeInside = new Uint8Array(count);
+  let nestedDecltype = 0;
+  for (let i = 0; i < count; i++) {
+    nestedDecltype += decltypeDelta[i];
+    decltypeInside[i] = nestedDecltype > 0 ? 1 : 0;
+  }
+  const castStarts = new Map();
+  for (let i = 0; i < count; i++) {
+    if ((!CASTS.has(T[i]) && T[i] !== 'bit_cast') || T[i + 1] !== '<') continue;
+    let targetEnd = i + 2;
+    let angleDepth = 0;
+    for (; targetEnd < count; targetEnd++) {
+      if (T[targetEnd] === '<') angleDepth++;
+      else if (T[targetEnd] === '>') {
+        if (angleDepth === 0) break;
+        angleDepth--;
+      }
+    }
+    if (T[targetEnd] !== '>' || T[targetEnd + 1] !== '(') continue;
+    const parsed = parseType(T, i + 2);
+    const targetText = T.slice(i + 2, targetEnd).join(' ');
+    const targetType = parsed?.next === targetEnd ? parsed.type : {
+      n: targetText, a: [], ind: T.slice(i + 2, targetEnd).includes('*'),
+    };
+    const open = targetEnd + 1;
+    const end = close[open];
+    if (end <= open + 1) continue;
+    if (!castStarts.has(open + 1)) castStarts.set(open + 1, []);
+    castStarts.get(open + 1).push({ end: end - 1, type: targetType, text: targetText, kind: T[i] });
+  }
+  const castAt = new Array(count).fill(null);
+  const activeCasts = [];
+  for (let i = 0; i < count; i++) {
+    while (activeCasts.length && activeCasts[activeCasts.length - 1].end < i) activeCasts.pop();
+    for (const cast of castStarts.get(i) ?? []) activeCasts.push(cast);
+    castAt[i] = activeCasts[activeCasts.length - 1] ?? null;
+  }
+  return { text: T, line: L, close, stmtStart, stmtEnd, stmtInfo, uses, declNames, methodOwnerAt, qualifiedMethodAt,
+    decltypeInside, castAt };
+}
+
+function prepareLiveElementIndex(T, close, liveSized) {
+  const liveNames = new Set([...liveSized.values()].flatMap((names) => [...names]));
+  const rootAt = new Int32Array(T.length).fill(-1);
+  const calls = [];
+  const active = [];
+  for (let i = 0; i < T.length; i++) {
+    while (active.length && active[active.length - 1].end < i) active.pop();
+    if (T[i] === 'ElementAt' && T[i + 1] === '(' && close[i + 1] >= 0) {
+      const parent = active.at(-1);
+      const root = parent ? parent.root : calls.length;
+      if (!parent) calls.push({ end: close[i + 1], specs: new Set() });
+      active.push({ end: close[i + 1], root });
+    }
+    const current = active.at(-1);
+    if (!current) continue;
+    rootAt[i] = current.root;
+    if (liveNames.has(T[i])) calls[current.root].specs.add(T[i]);
+  }
+  return { rootAt, calls };
+}
+
 const sameType = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 function addGlobal(map, name, type) {
@@ -338,33 +611,217 @@ function addGlobal(map, name, type) {
 
 // Scans one file. `collect` is the first pass: it fills ctx.globals and ctx.funcs
 // and reports nothing.
-function scanFile(ctx, file, code, collect) {
-  const { text: T, line: L } = tokenize(code);
-  const close = matchClose(T);
+function scanFile(ctx, file, code, collect, registerTypes = collect) {
+  const { text: T, line: L, close, stmtStart, stmtEnd, stmtInfo, uses, declNames, methodOwnerAt, qualifiedMethodAt, decltypeInside, castAt } = code.tokens;
   const findings = [];
   const seen = new Set();
+  const forwardTypeRefs = new Set();
   const report = (kind, idx, what, extra = {}) => {
     if (collect) return;
+    if ((kind === 'member' || kind === 'suspect') && decltypeInside[idx]) return;
     const key = kind + ':' + idx;
     if (seen.has(key)) return;
     seen.add(key);
     findings.push({ file, line: L[idx], kind, what, ...extra });
   };
 
-  const scopes = [{ kind: 'file', syms: new Map() }];
+  const scopes = [{ kind: 'file', syms: new Map(), aliases: new Map(), namespaceAliases: new Map(), typeName: null,
+    namespaceKey: '', classKey: null, thisType: null, methodOwner: null, pendingMethodOwner: null }];
   const parens = [];
+  const lambdaParameterTypes = new Map();
   let lastParen = null;
   let unresolved = 0;
+
+  const qualifiedLocalName = (name) => [
+    ...(scopes.at(-1).classKey ?? scopes.at(-1).namespaceKey ?? '').split('::').filter(Boolean),
+    name,
+  ].filter(Boolean).join('::');
 
   const lookup = (name) => {
     for (let k = parens.length - 1; k >= 0; k--) if (parens[k].has(name)) return parens[k].get(name);
     if (lastParen && lastParen.has(name)) return lastParen.get(name);
-    for (let k = scopes.length - 1; k >= 0; k--) if (scopes[k].syms.has(name)) return scopes[k].syms.get(name);
+    for (let k = scopes.length - 1; k >= 0; k--) {
+      if (scopes[k].syms.has(name)) return scopes[k].syms.get(name);
+      const owner = scopes[k].thisType && ctx.localType(scopes[k].thisType);
+      const inherited = localMember(owner, name);
+      if (inherited) return inherited;
+    }
     if (ctx.globals.has(name)) return ctx.globals.get(name);
     return null;
   };
 
-  const elemOf = (t) => (t && ELEMENT_CONTAINERS.has(t.n) && t.a[0] ? unwrap(t.a[0]) : null);
+  function localMember(local, name) {
+    for (let depth = 0; local && depth < 64; depth++) {
+      if (local.members.has(name)) return local.members.get(name);
+      const base = ctx.localType(local.base);
+      if (base === local) return null;
+      local = base;
+    }
+    return null;
+  }
+
+  function resolveType(t, seen = new Set(), owner = null) {
+    if (!t) return null;
+    if (t.localKey && ctx.localType(t.localKey)) return { ...t, localKey: t.localKey };
+    if (t.qualifiedName) {
+      const expanded = expandNamespaceAliases(t.qualifiedName);
+      if (expanded === null) return null;
+      if (expanded !== t.qualifiedName) t = { ...t, qualifiedName: expanded };
+    }
+    if (t.qualifiedName && !ctx.index.has(t.n) && !WRAPPER_NAMES.has(t.n) && !BUILTIN_TYPES.has(t.n)) {
+      const local = ctx.localTypesQualified.get(t.qualifiedName);
+      if (local) return { ...t, localKey: t.qualifiedName };
+      const parts = t.qualifiedName.split('::');
+      for (let split = parts.length - 1; split > 0; split--) {
+        const aliasName = parts.slice(0, split).at(-1);
+        let alias;
+        for (let k = scopes.length - 1; k >= 0; k--) {
+          if (scopes[k].aliases.has(aliasName)) { alias = scopes[k].aliases.get(aliasName); break; }
+        }
+        alias ??= ctx.aliases.get(aliasName);
+        if (!alias) continue;
+        const { aliasOwner, ...aliasType } = alias;
+        const base = resolveType(aliasType, seen, aliasOwner ?? owner);
+        const baseKey = base?.localKey ?? base?.qualifiedName ?? base?.n;
+        const nestedKey = baseKey ? `${baseKey}::${parts.slice(split).join('::')}` : null;
+        if (nestedKey && ctx.localTypesQualified.has(nestedKey)) return { ...t, localKey: nestedKey };
+      }
+      if (t.qualifiedName.startsWith('std::')) return { ...t, external: true };
+      if (collect) forwardTypeRefs.add(t.qualifiedName);
+      return null;
+    }
+    let alias = null;
+    let found = false;
+    for (let k = scopes.length - 1; k >= 0; k--) {
+      if (scopes[k].aliases.has(t.n)) { alias = scopes[k].aliases.get(t.n); found = true; break; }
+    }
+    if (!found && ctx.aliases.has(t.n)) { alias = ctx.aliases.get(t.n); found = true; }
+    if (found) {
+      if (!alias || seen.has(t.n)) return null;
+      if (alias.qualifiedName?.split('::').at(-1) === alias.n && ctx.index.has(alias.n)) {
+        const { aliasOwner, ...aliasType } = alias;
+        return { ...aliasType, ind: alias.ind || t.ind };
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(t.n);
+      const { aliasOwner, ...aliasType } = alias;
+      return resolveType({ ...aliasType, ind: alias.ind || t.ind }, nextSeen, aliasOwner ?? owner);
+    }
+    const args = t.a.map((arg) => resolveType(arg, seen, owner));
+    if (args.some((arg) => !arg)) return null;
+    if (owner) {
+      const ownerName = `${owner}::${t.n}`;
+      if (ctx.localTypesQualified.has(ownerName)) return { ...t, a: args, localKey: ownerName };
+    }
+    for (let k = scopes.length - 1; k >= 0; k--) {
+      if (scopes[k].classKey) {
+        const className = `${scopes[k].classKey}::${t.n}`;
+        if (ctx.localTypesQualified.has(className)) return { ...t, a: args, localKey: className };
+      }
+      if (scopes[k].namespaceKey) {
+        const namespaceName = `${scopes[k].namespaceKey}::${t.n}`;
+        if (ctx.localTypesQualified.has(namespaceName)) return { ...t, a: args, localKey: namespaceName };
+      }
+    }
+    const local = ctx.localTypes.get(t.n);
+    if (!local && !ctx.index.has(t.n) && !WRAPPER_NAMES.has(t.n) && !BUILTIN_TYPES.has(t.n) && collect) forwardTypeRefs.add(t.n);
+    return { ...t, a: args, ...(local ? { localKey: t.n } : {}) };
+  }
+
+  function enclosingMethodOwner(i) {
+    const scope = scopes.at(-1);
+    if (scope?.methodOwner) return scope.methodOwner;
+    const raw = methodOwnerAt[i];
+    if (!raw) return null;
+    const namespaceKey = scope?.namespaceKey ?? '';
+    return namespaceKey && raw !== namespaceKey && !raw.startsWith(`${namespaceKey}::`)
+      ? `${namespaceKey}::${raw}` : raw;
+  }
+
+  const elemOf = (t) => {
+    if (!t) return null;
+    if (MAP_CONTAINERS.has(t.n) && t.a.length >= 2) return { n: 'pair', a: [t.a[0], t.a[1]], ind: false };
+    if (ELEMENT_CONTAINERS.has(t.n) && t.a[0]) return unwrap(t.a[0]);
+    return null;
+  };
+
+  function bindIteratorAlgorithmLambda(open, end, element) {
+    const elementParams = ITERATOR_LAMBDA_ELEMENT_PARAMS.get(T[open - 1]);
+    if (!elementParams) return;
+    let comma = -1;
+    for (let p = open + 1; p < end; p++) {
+      if (['(', '[', '{'].includes(T[p]) && close[p] > p) { p = close[p]; continue; }
+      if (T[p] === ',') { comma = p; break; }
+    }
+    if (comma < 0) return;
+    for (let p = comma + 1; p < end; p++) {
+      if (T[p] !== '[' || close[p] < 0) continue;
+      const paramsOpen = close[p] + 1;
+      if (T[paramsOpen] !== '(' || close[paramsOpen] < 0) continue;
+      let parameterIndex = 0;
+      for (let k = paramsOpen + 1; k < close[paramsOpen]; k++) {
+        if (['(', '[', '{'].includes(T[k]) && close[k] > k) { k = close[k]; continue; }
+        if (T[k] === ',') { parameterIndex++; continue; }
+        if (T[k] !== 'auto') continue;
+        let name = k + 1;
+        while (['*', '&', '&&', 'const'].includes(T[name])) name++;
+        if (elementParams.includes(parameterIndex) && isName(T[name])) lambdaParameterTypes.set(k, element);
+      }
+      return;
+    }
+  }
+
+  function storeAlias(name, type) {
+    const scope = scopes[scopes.length - 1];
+    const aliasOwner = scope.classKey ?? scope.namespaceKey ?? null;
+    const target = type ? { ...type, aliasOwner } : null;
+    if (collect && target) resolveType(target, new Set(), aliasOwner);
+    if (scope.aliases.has(name) && !sameType(scope.aliases.get(name), target)) scope.aliases.set(name, null);
+    else scope.aliases.set(name, target);
+    if (scope.kind === 'file' || scope.kind === 'namespace') addGlobal(ctx.aliases, name, target);
+  }
+
+  function expandNamespaceAliases(name) {
+    const parts = name.split('::');
+    for (let k = scopes.length - 1; k >= 0; k--) {
+      const aliases = scopes[k].namespaceAliases;
+      if (!aliases?.has(parts[0])) continue;
+      const target = aliases.get(parts[0]);
+      return target ? `${target}${parts.length > 1 ? `::${parts.slice(1).join('::')}` : ''}` : null;
+    }
+    return name;
+  }
+
+  function parseNamespaceAlias(i) {
+    if (!isName(T[i + 1]) || T[i + 2] !== '=') return false;
+    const parts = [];
+    for (let p = i + 3; p < T.length; p++) {
+      if (isIdent(T[p])) { parts.push(T[p]); continue; }
+      if (T[p] === '::' && parts.length) continue;
+      if (T[p] === ';' && parts.length) {
+        const scope = scopes[scopes.length - 1];
+        const target = parts.join('::');
+        if (scope.namespaceAliases.has(T[i + 1]) && scope.namespaceAliases.get(T[i + 1]) !== target) {
+          scope.namespaceAliases.set(T[i + 1], null);
+        } else scope.namespaceAliases.set(T[i + 1], target);
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function parseAlias(i) {
+    if (T[i] === 'using' && isName(T[i + 1]) && T[i + 2] === '=') {
+      const type = parseType(T, i + 3);
+      if (type && T[type.next] === ';') { storeAlias(T[i + 1], type.type); return true; }
+    }
+    if (T[i] === 'typedef') {
+      const type = parseType(T, i + 1);
+      if (type && isName(T[type.next]) && T[type.next + 1] === ';') { storeAlias(T[type.next], type.type); return true; }
+    }
+    return false;
+  }
 
   // Parses a primary and its postfix operators from T[i]. Returns { type, end }.
   function evalChain(i) {
@@ -397,17 +854,63 @@ function scanFile(ctx, file, code, collect) {
       else unresolved++;
       return null;
     }
+    if (recv.smart) {
+      const pointed = { ...recv, smart: false };
+      if (call && (name === 'get' || name === 'operator->')) return pointed;
+      return member(pointed, name, call, idx);
+    }
+    if (recv.external) return null;
+    if (VALUE_WRAPPERS.has(recv.n)) {
+      const value = recv.a[0] ?? null;
+      if (call && ['value', 'operator*', 'operator->'].includes(name)) return value;
+      return value ? member(value, name, call, idx) : null;
+    }
+    if (recv.n === 'std_iterator') {
+      const element = recv.a[0];
+      if (call && (name === 'operator*' || name === 'operator->')) return element;
+      if (element?.n === 'pair' && (name === 'first' || name === 'second')) return element.a[name === 'first' ? 0 : 1] ?? null;
+      return element ? member(element, name, call, idx) : null;
+    }
+    if (recv.n === 'pair' && (name === 'first' || name === 'second')) return recv.a[name === 'first' ? 0 : 1] ?? null;
     if (CONTAINERS.has(recv.n)) {
       if (name === 'Data' || name === 'GetData') return recv;
+      const element = elemOf(recv);
+      if (call && element && ['begin', 'cbegin', 'end', 'cend', 'rbegin', 'rend', 'crbegin', 'crend'].includes(name)) {
+        return { n: 'std_iterator', a: [element], ind: true };
+      }
+      if (call && MAP_CONTAINERS.has(recv.n) && ['find', 'lower_bound', 'upper_bound'].includes(name)) {
+        return { n: 'std_iterator', a: [element], ind: true };
+      }
+      if (call && MAP_CONTAINERS.has(recv.n) && ['at', 'operator[]'].includes(name)) return recv.a[1] ?? null;
       return null;
     }
     if (recv.n === 'PluginField') return call && name === 'In' ? unwrap(recv.a[0]) : null;
-    if (!ctx.index.has(recv.n)) return null; // a plugin's own type
-    if (call) return ctx.methodReturn(recv.n, name);
+    if (!ctx.index.has(recv.n)) {
+      const local = ctx.localType(recv.localKey ?? recv.n);
+      if (local) {
+        if (local.ambiguous) {
+          if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+          else unresolved++;
+          return null;
+        }
+        if (call && local.methods.has(name)) return local.methods.get(name);
+        if (!call) {
+          const inherited = localMember(local, name);
+          if (inherited) return inherited;
+        }
+        if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+        else unresolved++;
+        return null;
+      }
+      if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+      else unresolved++;
+      return null;
+    }
+    if (call) return ctx.localType(recv.localKey ?? recv.n)?.methods.get(name) ?? ctx.methodReturn(recv.n, name);
     const m = ctx.findMember(recv.n, name);
     if (!m) return null;
     if (m.game) report('member', idx, `${recv.n}::${name}`, { cls: recv.n, owner: m.owner, pkg: ctx.index.get(m.owner).pkg, member: name });
-    return typeFromText(m.text);
+    return resolveType(typeFromText(m.text));
   }
 
   function evalPrimary(i) {
@@ -418,15 +921,19 @@ function scanFile(ctx, file, code, collect) {
       if (c < 0) return { type: null, end: i + 1 };
       // C-style cast: (Known*)operand
       const ty = parseType(T, i + 1);
-      if (ty && ty.next === c && ctx.known(ty.type) && ty.type.n !== 'auto' && (isName(T[c + 1]) || T[c + 1] === '(' || T[c + 1] === '*' || T[c + 1] === '&')) {
+      const castType = ty ? resolveType(ty.type) : null;
+      if (ty && ty.next === c && ctx.known(castType) && castType.n !== 'auto' && (isName(T[c + 1]) || T[c + 1] === '(' || T[c + 1] === '*' || T[c + 1] === '&')) {
         const op = evalChain(c + 1);
-        return { type: unwrap(ty.type), end: op.end };
+        return { type: valueType(castType), end: op.end };
       }
       const inner = evalChain(i + 1);
       return { type: inner.end === c ? inner.type : null, end: c + 1 };
     }
     if (!isIdent(t) || (NOT_NAMES.has(t) && t !== 'this')) return { type: null, end: i + 1 };
-    if (t === 'this') return { type: null, end: i + 1 };
+    if (t === 'this') {
+      const owner = scopes.at(-1)?.thisType;
+      return { type: owner ? { n: owner, a: [], ind: true } : null, end: i + 1 };
+    }
     // Qualified name: A::B::C
     const segs = [t];
     let p = i + 1;
@@ -437,20 +944,44 @@ function scanFile(ctx, file, code, collect) {
     if (T[p] === '<' && (CASTS.has(last) || GENERIC_RETURNS.has(last))) {
       const r = parseTypeArgs(T, p, 0);
       if (r && T[r.next] === '(' && close[r.next] >= 0) {
-        return { type: unwrap(r.args[0]), end: close[r.next] + 1 };
+        const argumentType = resolveType(r.args[0]);
+        const type = (last === 'make_shared' || last === 'make_unique' || SMART_POINTERS.has(last)) && argumentType
+          ? { ...unwrap(argumentType), ind: true, smart: true }
+          : valueType(argumentType);
+        return { type, end: close[r.next] + 1 };
       }
     }
     if (T[p] === '(' && close[p] >= 0) {
       const end = close[p] + 1;
+      if (ITERATOR_ALGORITHMS.has(last)) {
+        const range = evalChain(p + 1);
+        const element = elemOf(range.type) ?? (range.type?.n === 'std_iterator' ? range.type.a[0] : null);
+        if (element) {
+          bindIteratorAlgorithmLambda(p, close[p], element);
+          return { type: { n: 'std_iterator', a: [element], ind: true }, end };
+        }
+      }
+      if (segs.length === 1) {
+        const ownerKey = scopes.at(-1)?.methodOwner ?? scopes.at(-1)?.classKey;
+        const local = ctx.localType(ownerKey);
+        const method = localMethod(local, last);
+        if (method.found) return { type: method.type, end };
+      }
       if (segs.length >= 2) {
         const cls = segs[segs.length - 2];
         if (ctx.index.has(cls)) {
           if (last === 'GetDefaultObj') return { type: { n: cls, a: [], ind: true }, end };
           return { type: ctx.methodReturn(cls, last), end };
         }
-        return { type: null, end };
+        const local = ctx.localType(segs.slice(0, -1).join('::')) ?? ctx.localType(cls);
+        if (local) return { type: local.methods.get(last) ?? local.members.get(last) ?? null, end };
+        return { type: namespaceFunction(segs), end };
       }
-      return { type: ctx.funcs.get(last) ?? null, end };
+      return { type: namespaceFunction(segs), end };
+    }
+    if (segs.length >= 2) {
+      const local = ctx.localType(segs.slice(0, -1).join('::')) ?? ctx.localType(segs[segs.length - 2]);
+      if (local) return { type: local.members.get(last) ?? null, end: p };
     }
     // A plain name, or a namespace-qualified variable (Ns::Var) found by its last name.
     if (segs.length === 1 || !ctx.index.has(segs[segs.length - 2])) return { type: lookup(last), end: p };
@@ -462,11 +993,55 @@ function scanFile(ctx, file, code, collect) {
     return k === 'block';
   };
 
+  function namespaceFunction(nameParts) {
+    const namespaces = (scopes.at(-1)?.namespaceKey ?? '').split('::').filter(Boolean);
+    const candidates = [];
+    if (namespaces.length) candidates.push([...namespaces, ...nameParts].join('::'));
+    candidates.push(nameParts.join('::'));
+    if (nameParts.length === 1) candidates.push(nameParts[0]);
+    for (const candidate of candidates) if (ctx.funcs.has(candidate)) return ctx.funcs.get(candidate);
+    return null;
+  }
+
+  function localMethod(local, name) {
+    for (let depth = 0; local && depth < 64; depth++) {
+      if (local.methods.has(name)) return { found: true, type: local.methods.get(name) };
+      const base = ctx.localType(local.base);
+      if (base === local) break;
+      local = base;
+    }
+    return { found: false, type: null };
+  }
+
   function declare(name, type) {
     const sc = scopes[scopes.length - 1];
     if (parens.length) { parens[parens.length - 1].set(name, type); return; }
+    if (sc.kind === 'class' && sc.typeName) {
+      const local = ctx.localType(sc.classKey ?? sc.typeName);
+      if (local && !local.ambiguous) local.members.set(name, type);
+      return;
+    }
     sc.syms.set(name, type);
     if (sc.kind !== 'block') addGlobal(ctx.globals, name, type);
+  }
+
+  function declareAdditionalMembers(start, type) {
+    const scope = scopes[scopes.length - 1];
+    if (scope.kind !== 'class' || !scope.typeName || parens.length) return;
+    let p = start;
+    for (; p < T.length && T[p] !== ';' && T[p] !== '{' && T[p] !== '}'; p++) {
+      if (['(', '[', '{'].includes(T[p]) && close[p] > p) { p = close[p]; continue; }
+      if (T[p] !== ',') continue;
+      let n = p + 1;
+      let indirect = false;
+      while (['*', '&', '&&', 'const'].includes(T[n])) {
+        if (T[n] !== 'const') indirect = true;
+        n++;
+      }
+      if (!isName(T[n]) || !['=', '[', ',', ';'].includes(T[n + 1])) continue;
+      declare(T[n], { ...type, ind: type?.ind || indirect });
+      p = n + 1;
+    }
   }
 
   // `SR_FIELD(T, Class, Member, flags)`, or a plugin's macro over `(Class, Member)`: a
@@ -489,11 +1064,12 @@ function scanFile(ctx, file, code, collect) {
   function tryDeclaration(i) {
     const r = parseType(T, i);
     if (!r) return false;
-    const ty = r.type;
-    const isAuto = ty.n === 'auto';
+    const rawType = r.type;
+    const isAuto = rawType.n === 'auto';
+    const ty = resolveType(rawType, new Set(), enclosingMethodOwner(i));
     // A PascalCase type that is not a game type (the plugin's own or the Plugin SDK's) is
-    // declared as opaque, so a member read through it is never taken for a game member.
-    const opaque = !isAuto && !ctx.known(ty);
+    // recorded as unresolved. Only a source declaration proves that a type is plugin-owned.
+    const opaque = !!ty && !isAuto && !ctx.known(ty) && !BUILTIN_TYPES.has(ty.n);
     if (opaque && !/^[A-Z]/.test(ty.n)) return false;
     const name = T[r.next];
     if (!isName(name)) return false;
@@ -506,57 +1082,58 @@ function scanFile(ctx, file, code, collect) {
     } else if (isAuto) {
       if (follow === '=') type = fieldMacroType(r.next + 2) ?? evalChain(r.next + 2).type;
       else if (follow === ':') type = elemOf(evalChain(r.next + 2).type);
+      else if ((follow === ')' || follow === ',') && lambdaParameterTypes.has(i)) type = lambdaParameterTypes.get(i);
+      else if (follow === '(') type = null;
       else return false;
+    } else if (!ty) {
+      type = null;
     } else {
-      type = unwrap(ty);
+      type = valueType(ty);
       if (!ty.ind && !CONTAINERS.has(ty.n) && !UNWRAP.has(ty.n) && ctx.isGameStruct(ty.n)) {
         report('byvalue', i, `${ty.n} ${name}`, { struct: ty.n });
       }
     }
     // A function declaration or definition: remember its return type.
-    if (follow === '(' && !functionScope() && !parens.length && !isAuto) addGlobal(ctx.funcs, name, unwrap(ty));
-    else declare(name, type);
+    if (follow === '(' && !functionScope() && !parens.length && ty) {
+      let methodType = valueType(ty);
+      if (isAuto && close[r.next + 1] >= 0 && T[close[r.next + 1] + 1] === '->') {
+        const trailing = parseType(T, close[r.next + 1] + 2);
+        if (trailing) methodType = valueType(resolveType(trailing.type, new Set(), enclosingMethodOwner(i)));
+      }
+      const classScope = scopes.at(-1)?.kind === 'class' ? scopes.at(-1) : null;
+      if (classScope) {
+        const local = ctx.localType(classScope.classKey ?? classScope.typeName);
+        if (local && !local.ambiguous) local.methods.set(name, methodType);
+      }
+      else {
+        const namespaces = scopes.at(-1)?.namespaceKey?.split('::').filter(Boolean) ?? [];
+        addGlobal(ctx.funcs, [...namespaces, name].join('::'), methodType);
+      }
+    } else {
+      declare(name, type);
+      if (follow === ',' || follow === '=') declareAdditionalMembers(r.next + 1, type);
+    }
     return true;
   }
 
-  // Token indexes of the names declared with a container type (the token after
-  // `TArray<...>&`), so a second declaration of the same name is not a use.
-  let declNames = null;
-  const isDeclName = (k) => {
-    if (!declNames) {
-      declNames = new Set();
-      for (let p = 0; p < T.length; p++) {
-        if (CONTAINERS.has(T[p]) && T[p + 1] === '<' && T[p - 1] !== '.' && T[p - 1] !== '->') {
-          const r = parseType(T, p);
-          if (r && CONTAINERS.has(r.type.n)) declNames.add(r.next);
-        }
-      }
-    }
-    return declNames.has(k);
-  };
+  const isDeclName = (k) => declNames.has(k);
+  const liveElementIndex = prepareLiveElementIndex(T, close, ctx.liveSized);
+  const steppedLiveCache = new Map();
 
-  // Whether token k sits inside the arguments of a PluginMap::ElementAt call that
-  // passes one of `specs`.
+  // The token index assigns each use to its outermost enclosing ElementAt call.
   function inLiveElementAt(k, specs) {
-    for (let p = k - 1, depth = 0; p >= 0; p--) {
-      if (T[p] === ')') depth++;
-      else if (T[p] === '(') {
-        if (depth > 0) { depth--; continue; }
-        if (T[p - 1] === 'ElementAt' && close[p] > k) {
-          for (let q = p + 1; q < close[p]; q++) if (specs.has(T[q])) return true;
-        }
-      }
-    }
+    const root = liveElementIndex.rootAt[k];
+    if (root < 0) return false;
+    const passed = liveElementIndex.calls[root].specs;
+    for (const spec of specs) if (passed.has(spec)) return true;
     return false;
   }
 
-  // Whether the statement around token k reads `<spec>.resolvedSize`.
+  // Whether the pre-indexed statement reads `<spec>.resolvedSize`.
   function inResolvedSizeStatement(k, specs) {
-    let a = k;
-    while (a > 0 && !['{', '}', ';'].includes(T[a - 1])) a--;
-    for (let q = a; q < T.length && !['{', '}', ';'].includes(T[q]); q++) {
-      if (T[q] === 'resolvedSize' && T[q - 1] === '.' && specs.has(T[q - 2])) return true;
-    }
+    const resolved = stmtInfo.get(stmtStart[k])?.resolvedSize;
+    if (!resolved) return false;
+    for (const spec of specs) if (resolved.has(spec)) return true;
     return false;
   }
 
@@ -571,43 +1148,103 @@ function scanFile(ctx, file, code, collect) {
     if (inLiveElementAt(i, specs)) return true;
     const name = T[r.next];
     if (!isIdent(name) || NOT_NAMES.has(name)) return false;
+    const cacheKey = `${name}\0${[...specs].sort().join('\0')}`;
+    if (steppedLiveCache.has(cacheKey)) return steppedLiveCache.get(cacheKey);
     let live = 0;
-    for (let k = 0; k < T.length; k++) {
-      if (T[k] !== name || k === r.next || isDeclName(k) || ['.', '->', '::'].includes(T[k - 1])) continue;
+    for (const k of uses.get(name) ?? []) {
+      if (k === r.next || isDeclName(k) || ['.', '->', '::'].includes(T[k - 1])) continue;
       const indexed = T[k + 1] === '[' || (T[k + 1] === ')' && T[k + 2] === '[' && T[k - 1] === '*');
       if (!indexed && (inLiveElementAt(k, specs) || inResolvedSizeStatement(k, specs))) { live++; continue; }
       const member = (T[k + 1] === '.' || T[k + 1] === '->') && T[k + 2];
       const alias = (T[k + 1] === ';' || T[k + 1] === ',') && (T[k - 1] === '=' || (T[k - 1] === '*' && T[k - 2] === '='));
       const iterated = T[k - 1] === ':' && T[k + 1] === ')';
-      if (indexed || alias || iterated || (member && member !== 'Num' && member !== 'IsValidIndex')) return false;
+      if (indexed || alias || iterated || (member && member !== 'Num' && member !== 'IsValidIndex')) {
+        steppedLiveCache.set(cacheKey, false);
+        return false;
+      }
     }
-    return live > 0;
+    const result = live > 0;
+    steppedLiveCache.set(cacheKey, result);
+    return result;
   }
 
   function checkContainer(i) {
     const r = parseType(T, i);
-    if (!r || !CONTAINERS.has(r.type.n)) return;
+    if (!r || !CONTAINERS.has(r.type.n)) {
+      if (CONTAINERS.has(T[i]) && T[i + 1] === '<') {
+        for (let p = i + 2; p < T.length && ![';', '{', '}'].includes(T[p]); p++) {
+          if (T[p] !== 'decltype') continue;
+          const owner = decltypeGameOwner(p);
+          if (owner && ctx.isGame(owner)) report('stride', i, `${T[i]}<decltype(${owner}::member)>`, { struct: owner });
+          break;
+        }
+      }
+      return;
+    }
     const walk = (t) => {
+      const pointerWrapper = UNWRAP.has(t.n) || t.n === 'TSubclassOf';
       for (const a of t.a) {
-        if (!a.ind && ctx.isGameStruct(a.n) && !steppedLive(i, r, a.n)) report('stride', i, `${t.n}<${a.n}>`, { struct: a.n });
+        const liveTArrayStep = t === r.type && r.type.n === 'TArray' && !a.ind &&
+          ctx.isGameStruct(a.n) && steppedLive(i, r, a.n);
+        if (!pointerWrapper && !a.ind && ctx.isGameStruct(a.n) && !liveTArrayStep) {
+          report('stride', i, `${t.n}<${a.n}>`, { struct: a.n });
+        }
         walk(a);
       }
     };
     walk(r.type);
   }
 
+  function decltypeType(i) {
+    if (T[i] !== 'decltype' || T[i + 1] !== '(' || close[i + 1] < 0) return null;
+    const start = i + 2;
+    const end = close[i + 1];
+    let p = start;
+    if (T[p] === 'SDK' && T[p + 1] === '::') p += 2;
+    const cls = T[p];
+    if (ctx.index.has(cls) && T[p + 1] === '::' && isIdent(T[p + 2]) && p + 3 === end) {
+      const field = ctx.findMember(cls, T[p + 2]);
+      if (field) return typeFromText(field.text);
+    }
+    const expression = evalChain(start);
+    return expression.end === end ? expression.type : null;
+  }
+
+  function decltypeGameOwner(i) {
+    if (T[i] !== 'decltype' || T[i + 1] !== '(' || close[i + 1] < 0) return null;
+    const start = i + 2;
+    let p = start;
+    if (T[p] === 'SDK' && T[p + 1] === '::') p += 2;
+    if (ctx.index.has(T[p]) && T[p + 1] === '::') {
+      const field = ctx.findMember(T[p], T[p + 2]);
+      const fieldType = field ? typeFromText(field.text) : null;
+      return fieldType && ctx.isGameStruct(fieldType.n) ? fieldType.n : T[p];
+    }
+    const base = evalPrimary(start);
+    if (!base.type || !ctx.isGame(base.type.n) || !['->', '.'].includes(T[base.end])) return null;
+    const expression = evalChain(start);
+    return expression.type && ctx.isGameStruct(expression.type.n) ? expression.type.n : base.type.n;
+  }
+
   function checkSizeOf(i) {
     const t = T[i];
     if (T[i + 1] !== '(' || close[i + 1] < 0) return;
     const c = close[i + 1];
+    for (let p = i + 2; p < c; p++) {
+      if (T[p] !== 'decltype') continue;
+      const owner = decltypeGameOwner(p);
+      if (owner && ctx.isGame(owner)) { report('sizeof', i, `${t}(${owner})`, { struct: owner }); return; }
+    }
     if (t === 'offsetof') {
       const r = parseType(T, i + 2);
       if (r && ctx.isGame(r.type.n)) report('sizeof', i, `offsetof(${r.type.n}, ${T[r.next + 1] ?? ''})`, { struct: r.type.n });
       return;
     }
-    const r = parseType(T, i + 2);
+    const queryType = T[i + 2] === 'decltype' && close[i + 3] === c - 1 ? decltypeType(i + 2) : null;
+    const r = queryType ? null : parseType(T, i + 2);
     let name = null;
-    if (r && r.next === c && ctx.index.has(r.type.n)) name = r.type.n;
+    if (queryType && ctx.index.has(queryType.n)) name = queryType.n;
+    else if (r && r.next === c && ctx.index.has(r.type.n)) name = r.type.n;
     else {
       const e = evalChain(i + 2);
       if (e.end === c && e.type && ctx.index.has(e.type.n)) name = e.type.n;
@@ -621,25 +1258,81 @@ function scanFile(ctx, file, code, collect) {
     const prev = T[i - 1];
     const hex = /^0[xX]/.test(num);
     const value = hex ? parseInt(num.replace(/'/g, '').replace(/[uUlL]+$/, ''), 16) : NaN;
-    const stmtStart = (() => { let k = i; while (k > 0 && !['{', '}', ';'].includes(T[k - 1])) k--; return k; })();
-    const stmtEnd = (() => { let k = i; while (k < T.length && !['{', '}', ';'].includes(T[k])) k++; return k; })();
+    const start = stmtStart[i];
+    const end = stmtEnd[i];
+    const info = stmtInfo.get(start);
     // named offset constant: constexpr ... kFooOffset = 56;
-    if (prev === '=' && /^(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*$/.test(num) && /(?:^|[a-z_])(?:Off|Offset|OFFSET|Rva|RVA|Addr|Address)$/.test(T[i - 2] ?? '') && T.slice(stmtStart, i).some((x) => x === 'constexpr' || x === 'const')) {
+    if (prev === '=' && /^(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*$/.test(num) && /(?:^|[a-z_])(?:Off|Offset|OFFSET|Rva|RVA|Addr|Address)$/.test(T[i - 2] ?? '') && info?.hasConst) {
+      if (value === 0 || (!hex && Number(num.replace(/[uUlL]+$/, '')) === 0)) return;
       report('offset', i, `${T[i - 2]} = ${num}`);
       return;
     }
     if (!hex) return;
-    // hard address: a cast of a large literal
-    if (value >= 0x10000 && prev === '(' && (T[i - 2] === '>' || T[i - 2] === ')' || POINTER_TYPES.has(T[i - 3]))) {
+    if (value === 0) return;
+    // hard address: a cast of a large literal to a pointer or pointer-sized integer
+    if (value >= 0x10000 && (prev === '(' || prev === ')') && (isPointerAddressCast(i) || isWideIntegerCast(i))) {
       report('offset', i, `address ${num}`);
       return;
     }
     // base + 0x38, base - 0x10 in a pointer-ish statement
     if ((prev === '+' || prev === '-') && (isName(T[i - 2]) || T[i - 2] === ')' || T[i - 2] === ']')) {
-      const toks = T.slice(stmtStart, stmtEnd);
-      const pointerish = toks.some((x, k) => POINTERISH.has(x) || (POINTER_TYPES.has(x) && toks[k + 1] === '*') || (x === '*' && toks[k + 1] === '(' && (k === 0 || !isName(toks[k - 1]) && toks[k - 1] !== ')' && toks[k - 1] !== ']')));
-      if (pointerish) report('offset', i, T.slice(Math.max(stmtStart, i - 7), Math.min(stmtEnd, i + 2)).join(' '));
+      if (info?.pointerish) report('offset', i, T.slice(Math.max(start, i - 7), Math.min(end, i + 2)).join(' '));
     }
+  }
+
+  function isPointerAddressCast(i) {
+    if (T[i - 1] !== '(' && T[i - 1] !== ')') return false;
+    const namedCast = castAt[i];
+    if (namedCast) return targetCanHoldAddress(namedCast.type, namedCast.kind, namedCast.text);
+    // C-style cast: (Type*)value or (std::uintptr_t)value.
+    if (T[i - 1] === '(' && T[i - 2] === ')') {
+      const open = close[i - 2];
+      if (open >= 0) {
+        const target = parseType(T, open + 1);
+        if (target && target.next === i - 2) return targetCanHoldAddress(target.type, null, T.slice(open + 1, i - 2).join(' '));
+      }
+    }
+    if (T[i - 1] === ')') {
+      const open = close[i - 1];
+      if (open < 0) return false;
+      const target = parseType(T, open + 1);
+      return !!target && target.next === i - 1 && targetCanHoldAddress(target.type, null, T.slice(open + 1, i - 1).join(' '));
+    }
+    // Functional cast: Type*(value) / uintptr_t(value).
+    const castStart = i - 2;
+    if (castStart >= 0 && isIdent(T[castStart])) {
+      const target = parseType(T, castStart);
+      if (target && target.next === i - 1) {
+        if (isIdent(T[castStart - 1]) && /^[A-Z]/.test(T[castStart - 1]) && /^[a-z]/.test(T[castStart])) return false;
+        return targetCanHoldAddress(target.type, null, T.slice(castStart, i - 1).join(' '));
+      }
+    }
+    return false;
+  }
+
+  function isWideIntegerCast(i) {
+    const namedCast = castAt[i];
+    if (namedCast) return isWideIntegerTarget(namedCast.type, namedCast.text);
+    if (T[i - 1] === ')' && close[i - 1] >= 0) {
+      const open = close[i - 1];
+      const target = parseType(T, open + 1);
+      if (target?.next === i - 1) return isWideIntegerTarget(target.type, T.slice(open + 1, i - 1).join(' '));
+    }
+    return false;
+  }
+
+  function isWideIntegerTarget(type, text = '') {
+    const normalized = text.replace(/\s/g, '');
+    return (INTEGER_BITS.get(text) ?? INTEGER_BITS.get(type?.n) ?? 0) > 32 || POINTER_SIZED_INTEGERS.has(normalized) ||
+      POINTER_SIZED_INTEGERS.has(type?.n);
+  }
+
+  function targetCanHoldAddress(type, castKind, text = '') {
+    if (type.ind || POINTER_SIZED_INTEGERS.has(type.n) || isWideIntegerTarget(type, text)) return true;
+    if ((INTEGER_BITS.get(text) ?? INTEGER_BITS.get(type.n) ?? 0) > 0) return false;
+    // Unknown cast targets can be function-pointer typedefs or platform-sized aliases.
+    // The literal still has to appear inside an explicit cast expression.
+    return castKind === 'reinterpret_cast';
   }
 
   const prevIsValueEnd = (i) => {
@@ -647,24 +1340,100 @@ function scanFile(ctx, file, code, collect) {
     return p !== undefined && ((isIdent(p) && !NOT_NAMES.has(p)) || p === ')' || p === ']' || isNumber(p));
   };
 
+  function methodDefinitionAt(start, end, parent) {
+    if (['if', 'else', 'for', 'while', 'switch', 'catch', 'do'].includes(T[start])) return null;
+    for (let open = start; open < end; open++) {
+      if (T[open] !== '(' || close[open] <= open || close[open] >= end) continue;
+      const methodIndex = open - 1;
+      const methodName = T[methodIndex];
+      if (!isName(methodName) || ['noexcept', 'decltype', 'alignas', 'requires'].includes(methodName)) continue;
+      if (T[methodIndex - 1] === '::') {
+        // The prepass owns qualified-declaration recognition. Reuse its
+        // indexed result here instead of reparsing the qualifier backward.
+        const declaration = qualifiedMethodAt[methodIndex];
+        if (!declaration || declaration.open !== open) continue;
+        const rawOwner = declaration.owner;
+        const namespaceKey = parent.namespaceKey ?? '';
+        const owner = namespaceKey && rawOwner !== namespaceKey && !rawOwner.startsWith(`${namespaceKey}::`)
+          ? `${namespaceKey}::${rawOwner}` : rawOwner;
+        if (!ctx.localType(owner) && collect) forwardTypeRefs.add(owner);
+        return { owner, methodName, open, close: close[open], qualified: true };
+      }
+      if (parent.kind === 'class' && parent.classKey) {
+        return { owner: parent.classKey, methodName, open, close: close[open], qualified: false };
+      }
+    }
+    return null;
+  }
+
+  function recordQualifiedMethodReturn(info, start, end) {
+    if (!collect || !info?.qualified) return;
+    const local = ctx.localType(info.owner);
+    if (!local || local.ambiguous) return;
+    let returnType = parseType(T, start);
+    if (!returnType) return;
+    let arrow = -1;
+    for (let p = info.close + 1; p < end; p++) if (T[p] === '->') { arrow = p; break; }
+    if (returnType.type.n === 'auto' && arrow >= 0) returnType = parseType(T, arrow + 1);
+    if (!returnType) return;
+    local.methods.set(info.methodName, valueType(resolveType(returnType.type, new Set(), info.owner)));
+  }
+
   for (let i = 0; i < T.length; i++) {
     const t = T[i];
     if (t === '(') parens.push(new Map());
     else if (t === ')') { if (parens.length) { const done = parens.pop(); if (done.size || !lastParen) lastParen = done; } }
     else if (t === '{') {
       let prev = i - 1;
-      while (prev >= 0 && ['const', 'noexcept', 'override', 'final', 'mutable'].includes(T[prev])) prev--;
+      while (prev >= stmtStart[i] && ['const', 'noexcept', 'override', 'final', 'mutable', 'try'].includes(T[prev])) prev--;
+      const parent = scopes.at(-1);
       let kind = 'block';
       let syms = new Map();
+      const headStart = stmtStart[i];
+      const head = T.slice(headStart, i);
       if (T[prev] === ')' && lastParen) syms = lastParen;
-      else if (T[prev] !== ')') {
-        let k = i - 1;
-        while (k > 0 && !['{', '}', ';'].includes(T[k])) k--;
-        const head = T.slice(k, i);
-        if (head.includes('namespace')) kind = 'namespace';
-        else if (head.some((x, j) => (x === 'class' || x === 'struct' || x === 'union') && head[j - 1] !== 'enum')) kind = 'class';
+      if (head.includes('namespace')) kind = 'namespace';
+      else if (head.some((x, j) => (x === 'class' || x === 'struct' || x === 'union') && head[j - 1] !== 'enum')) kind = 'class';
+      const methodInfo = kind === 'block' ? methodDefinitionAt(headStart, i, parent) : null;
+      recordQualifiedMethodReturn(methodInfo, headStart, i);
+      let typeName = null;
+      if (kind === 'class') {
+        let typeIndex = -1;
+        for (let j = head.length - 1; j >= 0; j--) {
+          if (['class', 'struct', 'union'].includes(head[j]) && head[j - 1] !== 'enum' && head[j - 1] !== '<' && head[j - 1] !== ',') { typeIndex = j; break; }
+        }
+        const typeHeader = typeIndex >= 0 ? head.slice(typeIndex + 1) : [];
+        const colon = typeHeader.indexOf(':');
+        const typeParts = typeHeader.slice(0, colon >= 0 ? colon : typeHeader.length).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
+        typeName = typeParts.at(-1) ?? null;
       }
-      scopes.push({ kind, syms });
+      let namespaceName = null;
+      if (kind === 'namespace') {
+        const ns = head.indexOf('namespace');
+        namespaceName = head.slice(ns + 1).join('');
+      }
+      const namespaceKey = kind === 'namespace'
+        ? [parent.namespaceKey, namespaceName].filter(Boolean).join('::') : parent.namespaceKey;
+      const classKey = kind === 'class'
+        ? [parent.classKey ?? parent.namespaceKey, typeName].filter(Boolean).join('::') : parent.classKey;
+      let methodOwner = methodInfo?.owner ?? parent.methodOwner ?? null;
+      let pendingMethodOwner = parent.pendingMethodOwner ?? null;
+      const isLambdaBody = T[prev] === ')' && close[prev] >= 0 && T[close[prev] - 1] === ']';
+      if (pendingMethodOwner && !isLambdaBody && !methodInfo) {
+        methodOwner = pendingMethodOwner;
+        parent.pendingMethodOwner = null;
+        pendingMethodOwner = null;
+      }
+      const thisType = kind === 'class' ? classKey : methodOwner ?? parent.thisType;
+      const isConstructor = methodInfo && methodInfo.methodName === methodInfo.owner.split('::').at(-1);
+      const hasInitializerList = isConstructor && head.slice(methodInfo.close + 1).some((token) => token === ':');
+      const isBracedInitializer = hasInitializerList && isName(T[prev]) && T[prev] !== 'final';
+      if (isBracedInitializer && !parent.pendingMethodOwner) {
+        parent.pendingMethodOwner = methodInfo.owner;
+        pendingMethodOwner = methodInfo.owner;
+      }
+      scopes.push({ kind, syms, aliases: new Map(), namespaceAliases: new Map(), typeName, thisType,
+        namespaceName, namespaceKey, classKey, methodOwner, pendingMethodOwner });
       lastParen = null;
     } else if (t === '}') { if (scopes.length > 1) scopes.pop(); }
     else if (t === ';') lastParen = null;
@@ -684,7 +1453,48 @@ function scanFile(ctx, file, code, collect) {
       if (isIdent(T[p])) ctx.sizeChecked.add(T[p]);
     }
 
-    if ((t === 'struct' || t === 'class') && isName(T[i + 1]) && (T[i + 2] === '{' || T[i + 2] === ':' || T[i + 2] === 'final')) ctx.localTypes.add(T[i + 1]);
+    if (t === 'namespace') parseNamespaceAlias(i);
+    if (t === 'using' || t === 'typedef') parseAlias(i);
+
+    if (t === 'decltype' && close[i + 1] >= 0) {
+      const owner = decltypeGameOwner(i);
+      const name = T[close[i + 1] + 1];
+      if (owner && isName(name) && [';', '{', '='].includes(T[close[i + 1] + 2])) {
+        report('byvalue', i, `decltype(${owner}::member) ${name}`, { struct: owner });
+      }
+    }
+
+    if (registerTypes && ['struct', 'class', 'union'].includes(t) && !['<', ','].includes(T[i - 1]) && isName(T[i + 1])) {
+      let end = i + 1;
+      while (end < T.length && !['{', ';'].includes(T[end])) end++;
+      if (T[end] === '{') {
+      const preBase = T.slice(i + 1, end);
+      const colon = preBase.indexOf(':');
+      const nameParts = (colon >= 0 ? preBase.slice(0, colon) : preBase).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
+      const name = nameParts.at(-1) ?? T[i + 1];
+      const qualifiedName = qualifiedLocalName(name);
+      let qualified = ctx.localTypesQualified.get(qualifiedName);
+      if (!qualified) {
+        qualified = { members: new Map(), methods: new Map(), definitions: 0, ambiguous: false, base: null };
+        ctx.localTypesQualified.set(qualifiedName, qualified);
+      }
+      else {
+        qualified.ambiguous = true;
+        qualified.members.clear();
+        qualified.methods.clear();
+      }
+      qualified.definitions++;
+      if (colon >= 0) {
+        const base = preBase.slice(colon + 1).find((token) => isName(token) && !['public', 'private', 'protected', 'virtual'].includes(token));
+        if (base) qualified.base = base;
+      }
+      if (!ctx.localTypes.has(name)) ctx.localTypes.set(name, qualified);
+      else if (ctx.localTypes.get(name) !== qualified) {
+        const unqualified = ctx.localTypes.get(name);
+        if (!unqualified.ambiguous) ctx.localTypes.set(name, { members: new Map(), methods: new Map(), definitions: 2, ambiguous: true, base: null });
+      }
+      }
+    }
     if (t === 'reinterpret_cast' && T[i + 1] === '<') {
       const r = parseTypeArgs(T, i + 1, 0);
       if (r && ctx.localTypes.has(r.args[0].n)) report('overlay', i, `reinterpret_cast<${r.args[0].n}*>`, { struct: r.args[0].n });
@@ -698,13 +1508,14 @@ function scanFile(ctx, file, code, collect) {
 
     if (isIdent(t)) {
       if (CONTAINERS.has(t) && T[i + 1] === '<') checkContainer(i);
-      const declared = (ctx.index.has(t) || WRAPPER_NAMES.has(t) || QUAL.has(t) || t === 'SDK' || t === 'auto' || /^[A-Z]/.test(t)) && tryDeclaration(i);
+      const isAlias = ctx.aliases.has(t) || scopes.some((scope) => scope.aliases.has(t));
+      const declared = (ctx.index.has(t) || WRAPPER_NAMES.has(t) || ctx.localTypes.has(t) || isAlias || BUILTIN_TYPES.has(t) || QUAL.has(t) || t === 'SDK' || t === 'std' || t === 'auto' || /^[A-Z]/.test(t)) && tryDeclaration(i);
       void declared;
     }
     if (t === '(' && prevIsValueEnd(i)) continue;
     evalChain(i);
   }
-  return { findings, unresolved };
+  return { findings, unresolved, forwardTypeRefs };
 }
 
 // ---- driver --------------------------------------------------------------
@@ -756,20 +1567,37 @@ function pathRoot(file, sources) {
   }
 }
 
-export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index = null }) {
+export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index = null, operationStats = null }) {
   const allow = loadAllow(allowFile);
   const idx = index ?? loadSdkIndex(sdkDir);
   const ctx = new Context({ index: idx, allow, plugin });
   const files = listSources(sources);
-  const codes = files.map((f) => ({ file: f, code: stripNonCode(readFileSync(f, 'utf8')) }));
+  const codes = files.map((f) => {
+    const code = stripNonCode(readFileSync(f, 'utf8'));
+    return { file: f, code, tokens: prepareFile(code, operationStats) };
+  });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');
   const migrated = codes.some((c) => declaresMigrated(c.code));
-  for (const c of codes) scanFile(ctx, rel(c.file), c.code, true);
+  const forwardRefs = new Map();
+  for (const c of codes) {
+    const result = scanFile(ctx, rel(c.file), c, true);
+    forwardRefs.set(c.file, result.forwardTypeRefs);
+  }
+  const resolvesLater = (name) => {
+    if (ctx.localTypesQualified.has(name) || ctx.localTypes.has(name) || ctx.aliases.has(name)) return true;
+    const last = name.split('::').at(-1);
+    return ctx.localTypes.has(last) || ctx.aliases.has(last);
+  };
+  // Only replay files that referenced an alias or source type before its declaration.
+  for (const c of codes) {
+    if (![...(forwardRefs.get(c.file) ?? [])].some(resolvesLater)) continue;
+    scanFile(ctx, rel(c.file), c, true, false);
+  }
   // SR_SIZE_CHECK lists are plugin-wide; they are complete after the first pass.
   const all = [];
   let unresolved = 0;
   for (const c of codes) {
-    const r = scanFile(ctx, rel(c.file), c.code, false);
+    const r = scanFile(ctx, rel(c.file), c, false);
     all.push(...r.findings);
     unresolved += r.unresolved;
   }

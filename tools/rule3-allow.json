@@ -5,6 +5,7 @@
   "enginePackages": [
     { "names": ["Basic", "CoreUObject"], "reason": "UObject header and core engine layout (Index, Flags, Class, Name, Outer, TArray/FString/FName internals), identical across games" },
     { "names": ["Engine", "EngineSettings", "InputCore", "SlateCore", "Slate", "UMG"], "reason": "Unreal Engine runtime classes (actors, components, movement, controllers, widgets); read at their compiled engine layout on purpose, e.g. MaxWalkSpeed, Velocity" },
+    { "names": ["NetCore"], "reason": "Epic's NetCore engine package, whose compiled types belong to the engine" },
     { "names": ["GameplayAbilities", "GameplayTags", "GameplayTasks"], "reason": "Gameplay Ability System types such as FGameplayAttributeData and FGameplayEffectSpec, engine code kept compiled on purpose" },
     { "names": ["MassEntity", "MassCommon", "MassSpawner", "MassActors"], "reason": "Mass Entity framework types (FMassEntityHandle Index/SerialNumber), engine layout" },
     { "names": ["EnhancedInput"], "reason": "Enhanced Input mappings (FEnhancedActionKeyMapping), engine layout" },

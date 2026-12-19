@@ -1454,7 +1454,7 @@ see this, so the tool reads the plugin's sources against the Game-SDK headers an
 | `stride` | `TArray`, `TSet`, `TMap` or `TSparseArray` of a game struct held by value |
 | `byvalue` | a game struct held, copied or passed by value |
 | `overlay` | memory cast to a struct the plugin declares itself |
-| `offset` | pointer arithmetic with a hex constant, a hard address, or a named offset constant |
+| `offset` | pointer arithmetic with a hex constant; a large hex literal cast to a pointer, function pointer, pointer-sized integer, or wider than 32-bit integer; a hard address; or a named offset constant. Casts to integers of 32 bits or less and `FGuid` construction remain allowed. |
 
 `sizeof`, `stride` and `byvalue` of a struct pass when the plugin lists `SR_SIZE_CHECK(thatStruct)`,
 because the loader then checks the size on the running build. Engine classes (CoreUObject, Engine,

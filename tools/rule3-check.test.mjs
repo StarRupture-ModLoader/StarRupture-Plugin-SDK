@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { check, main, applyAllow, stripNonCode, declaresMigrated, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
+import { check, main, applyAllow, stripNonCode, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
 
 const member = (type, name, off) => `\t${type.padEnd(45)} ${name};`.padEnd(70) + ` // 0x${off.toString(16).padStart(4, '0')}(0x0008)(ZeroConstructor)`;
 
@@ -15,6 +15,11 @@ const CHIMERA = [
   '{',
   'public:',
   member('float', 'CurrentHealth', 0x40),
+  member('UCrHealth*', 'Owner', 0x60),
+  member('bool', 'bGameOnlyBitfield', 0x64),
+  member('void*', 'Images', 0x68),
+  member('void*', 'PayloadData', 0x70),
+  member('int32', 'Revision', 0x50),
   member('bool', 'bGameOnlyFlag', 0x44),
   member('struct FCrItem', 'Held', 0x48),
   member('TArray<struct FCrItem>', 'Items', 0x58),
@@ -35,13 +40,24 @@ const ENGINE = [
   'public:',
   member('float', 'MaxWalkSpeed', 0x100),
   member('bool', 'bGameOnlyFlag', 0x104), // same name on an engine class: not a suspect
+  member('bool', 'bIsCrouched', 0x10c),
+  member('UObject*', 'Owner', 0x108),
+  '};',
+  '',
+].join('\n');
+
+const NETCORE = [
+  'class UNetCoreThing : public UObject',
+  '{',
+  'public:',
+  member('int32', 'NetCoreValue', 0x20),
   '};',
   '',
 ].join('\n');
 
 const ALLOW = {
   gamePackages: [{ pattern: '^Chimera', reason: 'game code' }],
-  enginePackages: [{ names: ['Engine', 'CoreUObject'], reason: 'engine layout' }],
+  enginePackages: [{ names: ['Engine', 'CoreUObject', 'NetCore'], reason: 'engine layout' }],
   exceptions: [],
 };
 
@@ -53,6 +69,7 @@ function fixture(files, { allow = ALLOW } = {}) {
   mkdirSync(src);
   writeFileSync(join(sdk, 'Chimera_classes.hpp'), CHIMERA);
   writeFileSync(join(sdk, 'Engine_classes.hpp'), ENGINE);
+  writeFileSync(join(sdk, 'NetCore_classes.hpp'), NETCORE);
   for (const [name, body] of Object.entries(files)) writeFileSync(join(src, name), body);
   const allowFile = join(root, 'allow.json');
   writeFileSync(allowFile, JSON.stringify(allow));
@@ -62,11 +79,77 @@ function fixture(files, { allow = ALLOW } = {}) {
 function run(files, opts = {}) {
   const f = fixture(files, opts);
   try {
-    return check({ plugin: 'Fake', sdkDir: f.sdk, sources: [f.src], allowFile: f.allowFile, mode: opts.mode ?? 'report' });
+    return check({ plugin: 'Fake', sdkDir: f.sdk, sources: [f.src], allowFile: f.allowFile,
+      mode: opts.mode ?? 'report', operationStats: opts.operationStats ?? null });
   } finally { f.done(); }
 }
 
 const kinds = (r) => r.findings.map((x) => x.kind);
+
+test('qualified calls do not become method owners and ownership indexing scales linearly', () => {
+  const measurements = [];
+  for (const calls of [40, 80, 160, 320, 640]) {
+    const operationStats = {};
+    const expr = Array.from({ length: calls }, () => 'N::GetValue()').join(' + ');
+    const commaExpr = Array.from({ length: calls }, () => 'N::GetValue()').join(', ');
+    const result = run({ 'calls.cpp': [
+      `void f() { auto sum = ${expr}; N::GetValue(); }`,
+      `void g() { ${commaExpr}; }`,
+    ].join('\n') }, { operationStats });
+    assert.deepEqual(result.findings, []);
+    assert.equal(operationStats.qualifiedMethodHeaders ?? 0, 0);
+    assert.equal(operationStats.ownerAssignments ?? 0, 0);
+    assert.equal(operationStats.declarationTailChecks, calls * 2 + 1);
+    assert.ok(operationStats.ownerCandidateVisits <= operationStats.ownerSweepVisits);
+    measurements.push(operationStats.ownerCandidateVisits + operationStats.ownerSweepVisits +
+      (operationStats.qualifiedNameVisits ?? 0) + operationStats.declarationTailChecks);
+  }
+  for (let i = 1; i < measurements.length; i++)
+    assert.ok(measurements[i] <= measurements[i - 1] * 2.1,
+      `owner index work grew superlinearly: ${measurements.join(', ')}`);
+});
+
+test('qualified method declaration still supplies owner context to parameters', () => {
+  const operationStats = {};
+  const r = run({ 'qualified.cpp': [
+    'namespace Outer {',
+    '  struct Reader { struct Nested { SDK::UCrHealth* target; }; void Read(Nested*); };',
+    '  void Reader::Read(Nested* input) { auto* owner = input->target->Owner; }',
+    '}',
+  ].join('\n') }, { operationStats });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(operationStats.qualifiedMethodHeaders, 1);
+  assert.ok(operationStats.ownerAssignments > 0);
+});
+
+test('qualified function-try-block headers keep their owner context', () => {
+  const operationStats = {};
+  const r = run({ 'qualified-try.cpp': [
+    'namespace Outer {',
+    '  struct Reader { struct Nested { SDK::UCrHealth* target; }; void Read(Nested*); };',
+    '  void Reader::Read(Nested* input) try { auto* owner = input->target->Owner; } catch (...) {}',
+    '}',
+  ].join('\n') }, { operationStats });
+  assert.equal(operationStats.qualifiedMethodHeaders, 1);
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('out-of-class constructor initializer keeps owner context for game members', () => {
+  const operationStats = {};
+  const r = run({ 'constructor.cpp': [
+    'struct Reader {',
+    '  SDK::UCrHealth* target;',
+    '  Reader(SDK::UCrHealth* h);',
+    '};',
+    'Reader::Reader(SDK::UCrHealth* h) : target(h) {',
+    '  auto* o = target->Owner;',
+    '}',
+  ].join('\n') }, { operationStats });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+  assert.equal(operationStats.qualifiedMethodHeaders, 1);
+  assert.ok(operationStats.ownerAssignments > 0);
+});
 
 test('flags a direct member read through a typed pointer', () => {
   const r = run({ 'a.cpp': 'void f(SDK::UCrHealth* h) { float x = h->CurrentHealth; }\n' });
@@ -78,6 +161,85 @@ test('flags a direct member read through a typed pointer', () => {
 test('does not flag an engine class member', () => {
   const r = run({ 'a.cpp': 'void f(SDK::UEngineThing* e) { float x = e->MaxWalkSpeed; }\n' });
   assert.deepEqual(r.findings, []);
+});
+
+test('qualified SDK member type queries pass while evaluated game member reads remain caught', () => {
+  const r = run({ 'a.cpp': [
+    'using HealthType = decltype(SDK::UCrHealth::CurrentHealth);',
+    'void f(SDK::UCrHealth* h) { float x = h->CurrentHealth; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].line, 2);
+});
+
+test('decltype queries through typed and inferred receivers pass without hiding evaluated reads', () => {
+  const r = run({ 'a.cpp': [
+    'void typed(SDK::UCrHealth* h) { using T = decltype(h->CurrentHealth); }',
+    'void inferred(void* raw) {',
+    '  auto* h = static_cast<SDK::UCrHealth*>(raw);',
+    '  using T = decltype(h->CurrentHealth);',
+    '  float value = h->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].line, 5);
+});
+
+test('nested multiline decltype queries are ignored and adjacent evaluated access is caught', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '  using T = decltype(',
+    '    ((h)->CurrentHealth)',
+    '  );',
+    '  float value = h->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].line, 5);
+});
+
+test('decltype mapped-access macro definitions pass while compiled member-read macros remain caught', () => {
+  const query = run({ 'a.cpp': '#define HEALTH_TYPE(object) decltype((object)->CurrentHealth)\n' });
+  assert.deepEqual(query.findings, []);
+  const read = run({ 'a.cpp': '#define RAW_HEALTH(object) ((object)->CurrentHealth)\n' });
+  assert.deepEqual(kinds(read), ['suspect']);
+});
+
+test('sizeof and alignof of decltype game member types retain compiled-layout findings', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '  size_t size = sizeof(decltype(h->Held));',
+    '  size_t alignment = alignof(decltype(SDK::UCrHealth::Held));',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['sizeof', 'sizeof']);
+  assert.deepEqual(r.findings.map((x) => x.what), ['sizeof(FCrItem)', 'alignof(FCrItem)']);
+});
+
+test('decltype size queries preserve primitive, engine and SR_SIZE_CHECK behavior', () => {
+  const noFinding = run({ 'a.cpp': [
+    'void f(SDK::UEngineThing* e) {',
+    '  size_t size = sizeof(decltype(e->MaxWalkSpeed));',
+    '  size_t alignment = alignof(decltype(SDK::UEngineThing::MaxWalkSpeed));',
+    '  size_t engine = sizeof(SDK::UEngineThing);',
+    '  size_t primitive = sizeof(float);',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(noFinding.findings, []);
+  const covered = run({ 'a.cpp': [
+    'SR_SIZE_CHECK(FCrItem);',
+    'void f(SDK::UCrHealth* h) { size_t size = sizeof(decltype(h->Held)); }',
+  ].join('\n') });
+  assert.deepEqual(covered.findings, []);
+  assert.equal(covered.sizeChecked, 1);
+});
+
+test('decltype does not suppress offsetof or unrelated compiled offset diagnostics', () => {
+  const r = run({ 'a.cpp': [
+    'size_t member = offsetof(SDK::UCrHealth, CurrentHealth);',
+    'void f(void* p) { using AddressType = decltype(reinterpret_cast<uint8_t*>(p) + 0x38); }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r).sort(), ['offset', 'sizeof']);
 });
 
 test('follows auto, casts and method return types', () => {
@@ -108,6 +270,432 @@ test('a member of the plugin\'s own struct is not a game member', () => {
   assert.deepEqual(r.findings, []);
 });
 
+test('explicit shared and unique pointers distinguish local records from game objects', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'void f(std::shared_ptr<LocalRecord> shared, std::unique_ptr<LocalRecord>& unique, SDK::UCrHealth* game) {',
+    '  float a = shared->CurrentHealth;',
+    '  float b = unique->CurrentHealth;',
+    '  float c = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.match(r.findings[0].what, /UCrHealth::CurrentHealth/);
+});
+
+test('auto preserves pointee types from standard smart-pointer factories', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'void f(SDK::UCrHealth* game) {',
+    '  auto shared = std::make_shared<LocalRecord>();',
+    '  auto unique = std::make_unique<LocalRecord>();',
+    '  float a = shared->CurrentHealth;',
+    '  float b = unique->CurrentHealth;',
+    '  float c = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('shared-pointer aliases and alias chains retain local and game pointee distinctions', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'using FirstRecordPtr = std::shared_ptr<LocalRecord>;',
+    'using RecordPtr = FirstRecordPtr;',
+    'using GamePtr = std::shared_ptr<SDK::UCrHealth>;',
+    'void f(RecordPtr local, GamePtr game) {',
+    '  float a = local->CurrentHealth;',
+    '  float b = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('typedef smart-pointer aliases and get/dereference preserve pointee types', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'typedef std::unique_ptr<LocalRecord> FirstRecordPtr;',
+    'typedef FirstRecordPtr RecordPtr;',
+    'void f(RecordPtr local, SDK::UCrHealth* game) {',
+    '  float a = local.get()->CurrentHealth;',
+    '  float b = (*local).CurrentHealth;',
+    '  float c = local.operator->()->CurrentHealth;',
+    '  float d = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('optional value wrappers preserve plugin-owned and game-specific receiver types', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'void f(std::optional<LocalRecord> local, std::optional<SDK::UCrHealth*> game) {',
+    '  float a = local->CurrentHealth;',
+    '  float b = game.value()->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.match(r.findings[0].what, /UCrHealth::CurrentHealth/);
+});
+
+test('functions returning smart pointers and standard containers preserve result types', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'std::shared_ptr<LocalRecord> GetLocalRecord();',
+    'std::unordered_map<int, LocalRecord> GetLocalRecords();',
+    'void f(SDK::UCrHealth* game) {',
+    '  auto local = GetLocalRecord();',
+    '  auto found = GetLocalRecords().find(1);',
+    '  float a = local->CurrentHealth;',
+    '  float b = found->second.CurrentHealth;',
+    '  float c = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('namespace-qualified functions and optional method returns preserve nested local receiver types', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalSelection { int Revision; };',
+    'struct LocalService { std::optional<LocalSelection> GetSelection() const; };',
+    'struct LocalOwner { LocalService& service; std::optional<LocalSelection> selection; void Read(SDK::UCrHealth* game); };',
+    'namespace LocalConfig { LocalSelection GetSelection(); }',
+    'void LocalOwner::Read(SDK::UCrHealth* game) {',
+    '  auto fromMethod = service.GetSelection();',
+    '  auto fromNamespace = LocalConfig::GetSelection();',
+    '  int a = fromMethod->Revision;',
+    '  int b = selection->Revision;',
+    '  int c = fromNamespace.Revision;',
+    '  int d = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.match(r.findings[0].what, /UCrHealth::CurrentHealth/);
+});
+
+test('map and unordered-map iterator values distinguish local mapped records from game objects', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'using RecordMap = std::unordered_map<int, LocalRecord>;',
+    'void f(RecordMap& records, std::map<int, LocalRecord>& ordered, SDK::UCrHealth* game) {',
+    '  auto found = records.find(1);',
+    '  auto first = ordered.begin();',
+    '  std::map<int, LocalRecord>::iterator explicitIterator = ordered.begin();',
+    '  float a = found->second.CurrentHealth;',
+    '  float b = (*first).second.CurrentHealth;',
+    '  float c = explicitIterator->second.CurrentHealth;',
+    '  float d = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('standard sequence and associative container aliases infer range elements', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'using RecordList = std::vector<LocalRecord>;',
+    'using RecordMap = std::map<int, LocalRecord>;',
+    'void f(RecordList& records, RecordMap& mapped, SDK::UCrHealth* game) {',
+    '  for (const auto& record : records) { float a = record.CurrentHealth; }',
+    '  for (const auto& pair : mapped) { float b = pair.second.CurrentHealth; }',
+    '  float c = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('standard iterator algorithms infer generic lambda parameters and returned iterators', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'using RecordSpan = std::span<LocalRecord>;',
+    'void f(RecordSpan records, SDK::UCrHealth* game) {',
+    '  auto found = std::ranges::find_if(records, [](const auto& candidate) { return candidate.CurrentHealth > 0.0f; });',
+    '  float local = found->CurrentHealth;',
+    '  float compiled = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('standard array static members and out-of-class plugin receiver fields stay typed', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'struct LocalCatalog { static constexpr std::array<LocalRecord, 1> Items{}; };',
+    'struct LocalOwner { std::shared_ptr<LocalRecord> Value; void Check(SDK::UCrHealth* game); };',
+    'void LocalOwner::Check(SDK::UCrHealth* game) {',
+    '  float a = LocalCatalog::Items[0].CurrentHealth;',
+    '  float b = Value->CurrentHealth;',
+    '  float c = this->Value->CurrentHealth;',
+    '  float d = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('nested local receiver chains and same-named SDK members remain distinguishable', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalInner { float CurrentHealth; };',
+    'struct LocalOuter { std::shared_ptr<LocalInner> Nested; };',
+    'void f(SDK::UCrHealth* game) {',
+    '  auto local = std::make_shared<LocalOuter>();',
+    '  float a = local->Nested->CurrentHealth;',
+    '  float b = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.match(r.findings[0].what, /UCrHealth::CurrentHealth/);
+});
+
+test('a scoped alias shadows its outer alias without treating the game type as local', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { float CurrentHealth; };',
+    'using SelectedPtr = std::shared_ptr<LocalRecord>;',
+    'void f(SDK::UCrHealth* game) {',
+    '  SelectedPtr local;',
+    '  float a = local->CurrentHealth;',
+    '  {',
+    '    using SelectedPtr = SDK::UCrHealth*;',
+    '    SelectedPtr shadow = game;',
+    '    float b = shadow->CurrentHealth;',
+    '  }',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('conflicting and unresolved receiver types remain suspect instead of being treated as local', () => {
+  const r = run({
+    'a.cpp': 'SDK::UCrHealth* disputed;\n',
+    'b.cpp': 'LocalRecord* disputed;\nUnknownRecord* unresolved;\n',
+    'c.cpp': [
+      'struct LocalRecord { float CurrentHealth; };',
+      'void f() { float a = disputed->CurrentHealth; float b = unresolved->CurrentHealth; }',
+    ].join('\n'),
+  });
+  assert.deepEqual(kinds(r), ['suspect', 'suspect']);
+});
+
+test('colliding plugin types and unknown qualified receivers remain unresolved', () => {
+  const r = run({ 'a.cpp': [
+    'namespace First { struct Collision { int CurrentHealth; }; }',
+    'namespace Second { struct Collision { float PluginValue; }; }',
+    'struct LocalRecord { int CurrentHealth; };',
+    'void f(LocalRecord local, Unknown::Collision* unresolved, Unknown::LocalRecord* unresolvedSameName, SDK::UCrHealth* game) {',
+    '  int localValue = local.CurrentHealth;',
+    '  int unknownValue = unresolved->CurrentHealth;',
+    '  int sameNameValue = unresolvedSameName->CurrentHealth;',
+    '  float gameValue = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect', 'suspect', 'member']);
+});
+
+test('colliding same-named plugin methods stay ambiguous instead of merging return types', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { int CurrentHealth; };',
+    'namespace First { struct Factory { std::shared_ptr<LocalRecord> Get(); }; }',
+    'namespace Second { struct Factory { std::shared_ptr<SDK::UCrHealth> Get(); }; }',
+    'void f(Factory factory) {',
+    '  auto result = factory.Get();',
+    '  int value = result->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect']);
+});
+
+test('out-of-class methods resolve their nested receiver type despite a same-named peer type', () => {
+  const r = run({ 'a.cpp': [
+    'struct FirstOwner { struct Target { SDK::UCrHealth* Staged; }; void Read(Target& target); };',
+    'struct SecondOwner { struct Target { int PluginValue; }; };',
+    'void FirstOwner::Read(Target& target) { float value = target.Staged->CurrentHealth; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('namespace-qualified nested plugin types retain their local members', () => {
+  const r = run({ 'a.cpp': [
+    'namespace First::Second { class LocalService { public: struct Selection { int Revision; }; }; }',
+    'struct LocalOwner { std::optional<First::Second::LocalService::Selection> selection; void Read(SDK::UCrHealth* game); };',
+    'void LocalOwner::Read(SDK::UCrHealth* game) {',
+    '  int local = selection->Revision;',
+    '  float compiled = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('namespace aliases to nested plugin types retain their receiver members', () => {
+  const r = run({
+    'facts.h': [
+      'namespace Records {',
+      '  struct Facts { struct Spline { int PayloadData; }; };',
+      '}',
+    ].join('\n'),
+    'reader.cpp': [
+      'namespace Records {',
+      '  using Alias = Facts;',
+      '  void Read(Alias::Spline& spline, SDK::UCrHealth* game) {',
+      '    int local = spline.PayloadData;',
+      '    float compiled = game->CurrentHealth;',
+      '  }',
+      '}',
+    ].join('\n'),
+  });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('qualified aliases preserve their namespace-qualified local target outside namespace scope', () => {
+  const r = run({ 'a.cpp': [
+    'namespace Records { struct Facts { struct Spline { int PayloadData; }; }; using Alias = Facts; }',
+    'void Read(Records::Alias::Spline& spline, SDK::UCrHealth* game) {',
+    '  int local = spline.PayloadData;',
+    '  float compiled = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('namespace aliases resolve local type receivers without weakening game-member detection', () => {
+  const r = run({ 'a.cpp': [
+    'namespace Records { struct LocalRecord { int Revision; }; }',
+    'namespace R = Records;',
+    'void Read(R::LocalRecord& local, SDK::UCrHealth* game) {',
+    '  int localRevision = local.Revision;',
+    '  float compiled = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('comma-declared local members are recorded without masking the same SDK member', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalStamp { std::uint64_t Request = 0, Revision = 0; };',
+    'void Read(LocalStamp& local, SDK::UCrHealth* game) {',
+    '  auto revision = local.Revision;',
+    '  float compiled = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('nested service selections retain local member types through optional and return wrappers', () => {
+  const r = run({ 'types.h': [
+    'namespace Services::Map::Terrain {',
+    '  class TerrainService { public: struct Selection { int Revision; }; std::optional<Selection> GetSelection(); };',
+    '}',
+  ].join('\n'), 'reader.cpp': [
+    'namespace Presentation {',
+    '  class Owner {',
+    '    Services::Map::Terrain::TerrainService& service_;',
+    '    std::optional<Services::Map::Terrain::TerrainService::Selection> selection_;',
+    '    void Read(SDK::UCrHealth* game) {',
+    '      const auto selected = service_.GetSelection();',
+    '      if (selected) { int value = selected->Revision; }',
+    '      int cached = selection_->Revision;',
+    '      float compiled = game->CurrentHealth;',
+    '    }',
+    '  };',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('out-of-class methods infer nested service selection members and keep game reads caught', () => {
+  const r = run({ 'types.h': [
+    'namespace Services::Map::Terrain {',
+    '  class TerrainService { public: struct Selection { int Revision; }; std::optional<Selection> GetSelection(); };',
+    '}',
+  ].join('\n'), 'owner.h': [
+    'namespace Presentation {',
+    '  class Owner {',
+    '    Services::Map::Terrain::TerrainService& service_;',
+    '    std::optional<Services::Map::Terrain::TerrainService::Selection> selection_;',
+    '    class Diagnostics;',
+    '  public: void Read(SDK::UCrHealth* game);',
+    '  };',
+    '}',
+    'namespace Peer { struct Owner { int CurrentHealth; }; }',
+  ].join('\n'), 'owner.cpp': [
+    'namespace Presentation {',
+    'using TerrainService = Services::Map::Terrain::TerrainService;',
+    'class Owner::Diagnostics { int localValue; };',
+    'void Owner::Read(SDK::UCrHealth* game) {',
+    '  const auto selected = service_.GetSelection();',
+    '  if (selected) { int value = selected->Revision; }',
+    '  int cached = selection_->Revision;',
+    '  float compiled = game->CurrentHealth; int compiledRevision = game->Revision;',
+    '}',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member', 'member']);
+});
+
+test('standard pointer-element containers do not report pointee game layout', () => {
+  const r = run({ 'a.cpp': [
+    'void f(std::vector<SDK::FCrItem*> raw, std::vector<std::shared_ptr<SDK::FCrItem>> shared, SDK::TArray<SDK::FCrItem*> engine) {',
+    '  auto* a = raw.data(); auto* b = shared.data(); auto* c = engine.GetData();',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings, []);
+});
+
+test('standard by-value game containers remain strides despite a live-size ElementAt site', () => {
+  const r = run({ 'a.cpp': [
+    'inline auto Item_Size = SR_SIZE(FCrItem);',
+    'void f(std::vector<SDK::FCrItem>& items) { PluginMap::ElementAt(items, 0, Item_Size); }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['stride']);
+  assert.equal(r.findings[0].what, 'vector<FCrItem>');
+});
+
+test('a live TArray step does not exempt a nested standard by-value container layout', () => {
+  const r = run({ 'a.cpp': [
+    'inline auto Item_Size = SR_SIZE(FCrItem);',
+    'void f(TArray<std::vector<SDK::FCrItem>>& items) { PluginMap::ElementAt(items, 0, Item_Size); }',
+  ].join('\n') });
+  assert.ok(kinds(r).includes('stride'));
+  assert.ok(r.findings.some((finding) => finding.what === 'vector<FCrItem>'));
+});
+
+test('qualified free functions do not borrow an unrelated namespace return type', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { int CurrentHealth; };',
+    'namespace Present { std::shared_ptr<LocalRecord> Fetch(); }',
+    'void f(SDK::UCrHealth* game) {',
+    '  auto local = Present::Fetch();',
+    '  auto unresolved = Missing::Fetch();',
+    '  int a = local->CurrentHealth;',
+    '  int b = unresolved->CurrentHealth;',
+    '  float c = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect', 'member']);
+});
+
+test('iterator algorithms infer only lambda parameters whose contracts are known', () => {
+  const r = run({ 'a.cpp': [
+    'struct LocalRecord { int CurrentHealth; };',
+    'void f(std::vector<LocalRecord>& records, SDK::UCrHealth& key) {',
+    '  auto found = std::lower_bound(records.begin(), records.end(), key, [](const auto& value, const auto& candidate) {',
+    '    return value.CurrentHealth < candidate.CurrentHealth;',
+    '  });',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect']);
+});
+
+test('improved receiver inference preserves game reads inside evaluated and decltype size contexts', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* game) {',
+    '  using Query = decltype(game->Held);',
+    '  size_t size = sizeof(decltype(game->Held));',
+    '  size_t alignment = alignof(decltype(game->Held));',
+    '  float evaluated = game->CurrentHealth;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['sizeof', 'sizeof', 'member']);
+});
+
 test('flags sizeof, stride and by-value of a game struct', () => {
   const r = run({ 'a.cpp': [
     'size_t n = sizeof(SDK::FCrItem);',
@@ -134,6 +722,211 @@ test('flags compiled offsets and named offset constants, not float constants', (
     'constexpr float kFloorOffset = 200.0;',
   ].join('\n') });
   assert.deepEqual(kinds(r).sort(), ['offset', 'offset']);
+});
+
+test('large hexadecimal casts to pointers and wide integers are reported while 32-bit uses pass', () => {
+  const r = run({ 'a.cpp': [
+    'uint32_t a = static_cast<uint32_t>(0x12345678);',
+    'int32_t small = static_cast<int32_t>(0x12345678);',
+    'FGuid guid(0x12345678, 0x23456789, 0x34567890, 0x45678901);',
+    'auto* b = reinterpret_cast<void*>(0x12345678);',
+    'auto c = static_cast<uintptr_t>(0x12345678);',
+    'auto d = (std::intptr_t)0x12345678;',
+    'auto e = UINT_PTR(0x12345678);',
+    'auto* f = (void*)0x12345678;',
+    'auto* cStyle = (uint8_t*)(0x140001000);',
+    'auto g = static_cast<uint64_t>(0x140001000);',
+    'auto h = static_cast<size_t>(0x140001000);',
+    'auto j = static_cast<int64_t>(0x140001000);',
+    'auto k = static_cast<DWORD64>(0x140001000);',
+    'auto fn = reinterpret_cast<Fn>(0x140001000);',
+    'auto* q = std::bit_cast<void*>(0x140001000);',
+    'auto bits = std::bit_cast<uint64_t>(0x140001000);',
+    'auto wideBits = std::bit_cast<unsigned long long>(0x140001000);',
+    'auto wide = static_cast<unsigned long long>(0x140001000);',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), Array(15).fill('offset'));
+  assert.deepEqual(r.findings.map((x) => x.line), [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+});
+
+test('decltype compiled layouts remain reported in nested, by-value and container contexts', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '  auto n = sizeof(std::remove_reference_t<decltype(h->CurrentHealth)>);',
+    '  decltype(h->CurrentHealth) copy{};',
+    '  TArray<decltype(h->CurrentHealth)> values;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r).sort(), ['byvalue', 'sizeof', 'stride']);
+});
+
+test('receiver inference preserves game type through class methods and fallback member names', () => {
+  const r = run({ 'a.cpp': [
+    'struct Service { SDK::UCrHealth* Find(); };',
+    'struct Reader { Service service; void Read() { auto* h = service.Find(); auto* o = h->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('receiver inference includes plugin base fields', () => {
+  const r = run({ 'a.cpp': [
+    'struct Base { SDK::UCrHealth* target; };',
+    'struct Derived : Base { void Read() { auto* o = target->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('receiver inference survives constructor initializer lists', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { SDK::UCrHealth* target; Reader(SDK::UCrHealth* h) : target(h) { auto* o = target->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('decorated templated classes and unions retain member receiver types', () => {
+  const r = run({ 'a.cpp': [
+    'template<class T> struct alignas(8) API Decorated { SDK::UCrHealth* value; };',
+    'union Values { SDK::UCrHealth* value; };',
+    'void f(Decorated<int> d, Values v) { auto* first = d.value; auto* second = v.value; auto* o = second->Owner; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('receiver inference handles trailing return types and using namespace', () => {
+  const r = run({ 'a.cpp': [
+    'using namespace SDK;',
+    'struct Reader { auto Find() -> UCrHealth*; };',
+    'void f(Reader r) { auto* h = r.Find(); auto* o = h->Owner; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member'], JSON.stringify({ findings: r.findings, unresolved: r.unresolved }));
+});
+
+test('enclosing class method calls keep their receiver owner through nested scopes', () => {
+  const r = run({ 'a.cpp': [
+    'namespace Outer::Inner {',
+    'struct Reader { SDK::UCrHealth* Find(); void Read() {',
+    '  auto* h = Find(); { auto lambda = [this] { auto* h2 = Find(); return h2; }; }',
+    '  auto* o = h->Owner;',
+    '} };',
+    'SDK::UCrHealth* Reader::Find() { return nullptr; }',
+    'struct Other { std::string* Find(); void Read() { auto* local = Find(); auto* o = local->Owner; } };',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('unresolved local trailing return methods do not throw or acquire unrelated method types', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { auto F() -> std::string; void Read() { auto* value = F(); auto* o = value->Owner; } };',
+    'struct Other { SDK::UCrHealth* F(); };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), []);
+});
+
+test('ordinary member access cannot overwrite a method trailing return type', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { auto Find() -> SDK::UCrHealth*; void Read() { auto* h = Find(); auto* unrelated = h->CurrentHealth; auto* again = Find(); auto* o = again->Owner; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member', 'member']);
+  assert.deepEqual(r.findings.map((f) => f.what), ['UCrHealth::CurrentHealth', 'UCrHealth::Owner']);
+});
+
+test('TArray analysis keeps accepted live-step behavior with repeated identifiers', () => {
+  const r = run({ 'a.cpp': [
+    'void f(int i) {',
+    '  SDK::TArray<SDK::FCrItem> items; PluginMap::ElementAt(items, 0, Item_Size);',
+    '  { SDK::TArray<SDK::FCrItem> items; auto& element = items[i]; }',
+    '  SDK::TArray<SDK::FCrItem> untouched;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((f) => f.line), [2, 3, 4]);
+});
+
+test('receiver inference restores the outer type after a shadowed local variable scope', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { SDK::UCrHealth* Find(); void Read() {',
+    '  auto* h = Find(); { std::string* h = nullptr; auto* ignored = h->size(); }',
+    '  auto* o = h->Owner;',
+    '} };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('nested aliased plugin records keep members distinct from same-named game fields', () => {
+  const r = run({ 'a.cpp': [
+    'namespace MiniMap::BuildingAcquisition {',
+    '  struct BuildingAcquiredFacts { struct Spline { std::optional<int> PayloadData; }; };',
+    '  using Facts = BuildingAcquiredFacts;',
+    '  struct Reader { void Read(const Facts::Spline& nativeSpline); };',
+    '  void Reader::Read(const Facts::Spline& nativeSpline) { if (nativeSpline.PayloadData) {} }',
+    '}',
+    'void unknown(void* value) { auto* payload = value->PayloadData; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect']);
+  assert.equal(r.findings[0].line, 7);
+});
+
+test('same-named plugin classes in separate files and namespaces keep distinct identities', () => {
+  const r = run({
+    'a.cpp': 'namespace A { struct Node { SDK::UCrHealth* value; }; }\n',
+    'b.cpp': 'namespace B { struct Node { SDK::UCrHealth* value; void Read() { auto* o = value->Owner; } }; }\n',
+  });
+  assert.deepEqual(kinds(r), ['member'], JSON.stringify({ findings: r.findings, unresolved: r.unresolved }));
+});
+
+test('SDK aliases preserve global SDK identity across source files', () => {
+  const r = run({
+    'a.cpp': 'using UCrHealth = SDK::UCrHealth;\n',
+    'b.cpp': 'void f(UCrHealth* h) { auto* o = h->Owner; }\n',
+  });
+  assert.deepEqual(kinds(r), ['member']);
+});
+
+test('engine bitfields are excluded while relevant game-only bitfields and interface fields stay distinguishable', () => {
+  const r = run({ 'a.cpp': [
+    'struct Hooks { void* Images; }; struct Style { bool bPersistent; };',
+    'void f(SDK::UEngineThing* character, Hooks* hooks, Style style, void* unknown) {',
+    '  bool a = character->bIsCrouched;',
+    '  auto* b = hooks->Images;',
+    '  bool c = style.bPersistent;',
+    '  bool d = unknown->bGameOnlyBitfield;',
+    '  auto* e = unknown->Images;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect', 'suspect']);
+  assert.deepEqual(r.findings.map((f) => f.member), ['bGameOnlyBitfield', 'Images']);
+  assert.deepEqual(r.findings.map((f) => f.line), [6, 7]);
+});
+
+test('zero scan adjustment defaults are ignored while nonzero compiled offsets remain reported', () => {
+  const r = run({ 'a.cpp': [
+    'constexpr int32_t kScanOffset = 0;',
+    'constexpr int32_t kFieldOffset = 0x38;',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['offset']);
+  assert.deepEqual(r.findings.map((x) => x.line), [2]);
+});
+
+test('compiled private game-field candidate offsets remain reported', () => {
+  const r = run({ 'a.cpp': 'constexpr int32_t kCurrentHealthOffset = 0x40;\n' });
+  assert.deepEqual(kinds(r), ['offset']);
+});
+
+test('NetCore compiled members are engine members while game-specific compiled members remain reported', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UNetCoreThing* n) { int x = n->NetCoreValue; }',
+    'void g(SDK::UCrHealth* h) { float x = h->CurrentHealth; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::CurrentHealth');
+});
+
+test('the official engine package configuration includes NetCore', () => {
+  const allow = loadAllow(new URL('./rule3-allow.json', import.meta.url));
+  assert.equal(allow.enginePackages.has('NetCore'), true);
 });
 
 test('flags a plugin struct laid over game memory', () => {
