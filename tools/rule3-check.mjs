@@ -568,7 +568,7 @@ function prepareFile(code, operationStats = null) {
     const end = close[open];
     if (end <= open + 1) continue;
     if (!castStarts.has(open + 1)) castStarts.set(open + 1, []);
-    castStarts.get(open + 1).push({ end: end - 1, type: targetType, text: targetText, kind: T[i] });
+    castStarts.get(open + 1).push({ argStart: open + 1, end: end - 1, type: targetType, text: targetText, kind: T[i] });
   }
   const castAt = new Array(count).fill(null);
   const activeCasts = [];
@@ -1283,7 +1283,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
   function isPointerAddressCast(i) {
     if (T[i - 1] !== '(' && T[i - 1] !== ')') return false;
     const namedCast = castAt[i];
-    if (namedCast) return targetCanHoldAddress(namedCast.type, namedCast.kind, namedCast.text);
+    if (namedCast?.argStart === i) return targetCanHoldAddress(namedCast.type, namedCast.kind, namedCast.text);
     // C-style cast: (Type*)value or (std::uintptr_t)value.
     if (T[i - 1] === '(' && T[i - 2] === ')') {
       const open = close[i - 2];
@@ -1312,7 +1312,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
 
   function isWideIntegerCast(i) {
     const namedCast = castAt[i];
-    if (namedCast) return isWideIntegerTarget(namedCast.type, namedCast.text);
+    if (namedCast?.argStart === i) return isWideIntegerTarget(namedCast.type, namedCast.text);
     if (T[i - 1] === ')' && close[i - 1] >= 0) {
       const open = close[i - 1];
       const target = parseType(T, open + 1);
@@ -1426,7 +1426,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       }
       const thisType = kind === 'class' ? classKey : methodOwner ?? parent.thisType;
       const isConstructor = methodInfo && methodInfo.methodName === methodInfo.owner.split('::').at(-1);
-      const hasInitializerList = isConstructor && head.slice(methodInfo.close + 1).some((token) => token === ':');
+      const hasInitializerList = isConstructor && T.slice(methodInfo.close + 1, i).some((token) => token === ':');
       const isBracedInitializer = hasInitializerList && isName(T[prev]) && T[prev] !== 'final';
       if (isBracedInitializer && !parent.pendingMethodOwner) {
         parent.pendingMethodOwner = methodInfo.owner;
@@ -1577,10 +1577,14 @@ export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index
     return { file: f, code, tokens: prepareFile(code, operationStats) };
   });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');
+  const scan = (c, collect, registerTypes) => {
+    if (operationStats) operationStats.scanFiles = (operationStats.scanFiles ?? 0) + 1;
+    return scanFile(ctx, rel(c.file), c, collect, registerTypes);
+  };
   const migrated = codes.some((c) => declaresMigrated(c.code));
   const forwardRefs = new Map();
   for (const c of codes) {
-    const result = scanFile(ctx, rel(c.file), c, true);
+    const result = scan(c, true);
     forwardRefs.set(c.file, result.forwardTypeRefs);
   }
   const resolvesLater = (name) => {
@@ -1591,13 +1595,13 @@ export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index
   // Only replay files that referenced an alias or source type before its declaration.
   for (const c of codes) {
     if (![...(forwardRefs.get(c.file) ?? [])].some(resolvesLater)) continue;
-    scanFile(ctx, rel(c.file), c, true, false);
+    scan(c, true, false);
   }
   // SR_SIZE_CHECK lists are plugin-wide; they are complete after the first pass.
   const all = [];
   let unresolved = 0;
   for (const c of codes) {
-    const r = scanFile(ctx, rel(c.file), c, false);
+    const r = scan(c, false);
     all.push(...r.findings);
     unresolved += r.unresolved;
   }

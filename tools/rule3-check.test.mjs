@@ -97,6 +97,7 @@ test('qualified calls do not become method owners and ownership indexing scales 
       `void g() { ${commaExpr}; }`,
     ].join('\n') }, { operationStats });
     assert.deepEqual(result.findings, []);
+    assert.equal(operationStats.scanFiles, 2);
     assert.equal(operationStats.qualifiedMethodHeaders ?? 0, 0);
     assert.equal(operationStats.ownerAssignments ?? 0, 0);
     assert.equal(operationStats.declarationTailChecks, calls * 2 + 1);
@@ -107,6 +108,15 @@ test('qualified calls do not become method owners and ownership indexing scales 
   for (let i = 1; i < measurements.length; i++)
     assert.ok(measurements[i] <= measurements[i - 1] * 2.1,
       `owner index work grew superlinearly: ${measurements.join(', ')}`);
+});
+
+test('each file is scanned twice, or three times when it references a type declared later', () => {
+  const plain = {};
+  run({ 'a.cpp': 'void f() {}\n', 'b.cpp': 'void g() {}\n' }, { operationStats: plain });
+  assert.equal(plain.scanFiles, 4);
+  const forward = {};
+  run({ 'a.cpp': 'void f(Later* l) {}\nstruct Later {};\n', 'b.cpp': 'void g() {}\n' }, { operationStats: forward });
+  assert.equal(forward.scanFiles, 5);
 });
 
 test('qualified method declaration still supplies owner context to parameters', () => {
@@ -149,6 +159,34 @@ test('out-of-class constructor initializer keeps owner context for game members'
   assert.equal(r.findings[0].what, 'UCrHealth::Owner');
   assert.equal(operationStats.qualifiedMethodHeaders, 1);
   assert.ok(operationStats.ownerAssignments > 0);
+});
+
+test('braced-init constructor keeps owner context after other code', () => {
+  const r = run({ 'constructor.cpp': [
+    'void Unrelated() {}',
+    'struct Reader {',
+    '  SDK::UCrHealth* target;',
+    '  Reader(SDK::UCrHealth* h);',
+    '};',
+    'Reader::Reader(SDK::UCrHealth* h) : target{h} {',
+    '  auto* o = target->Owner;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('braced-init constructor defined inside a class body keeps owner context', () => {
+  const r = run({ 'constructor.cpp': [
+    'struct Reader {',
+    '  SDK::UCrHealth* target;',
+    '  Reader(SDK::UCrHealth* h) : target{h} {',
+    '    auto* o = target->Owner;',
+    '  }',
+    '};',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
 });
 
 test('flags a direct member read through a typed pointer', () => {
@@ -749,6 +787,18 @@ test('large hexadecimal casts to pointers and wide integers are reported while 3
   assert.deepEqual(r.findings.map((x) => x.line), [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
 });
 
+test('large hexadecimal inside a call argument of a cast is not a cast operand', () => {
+  const r = run({ 'a.cpp': [
+    'auto* a = reinterpret_cast<void*>(Compute(0x12345678));',
+    'auto b = static_cast<uint64_t>(Hash(0xDEADBEEF));',
+    'auto* c = reinterpret_cast<void*>(0x12345678);',
+    'auto d = static_cast<uint64_t>(0xDEADBEEF);',
+    'auto e = (std::intptr_t)0x12345678;',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['offset', 'offset', 'offset']);
+  assert.deepEqual(r.findings.map((x) => x.line), [3, 4, 5]);
+});
+
 test('decltype compiled layouts remain reported in nested, by-value and container contexts', () => {
   const r = run({ 'a.cpp': [
     'void f(SDK::UCrHealth* h) {',
@@ -831,6 +881,14 @@ test('ordinary member access cannot overwrite a method trailing return type', ()
   ].join('\n') });
   assert.deepEqual(kinds(r), ['member', 'member']);
   assert.deepEqual(r.findings.map((f) => f.what), ['UCrHealth::CurrentHealth', 'UCrHealth::Owner']);
+});
+
+test('a method call result used directly with -> keeps its trailing return type', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { auto Find() -> SDK::UCrHealth*; void Read() { auto* o = Find()->Owner; auto* again = Find(); auto* p = again->CurrentHealth; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member', 'member']);
+  assert.deepEqual(r.findings.map((f) => f.what), ['UCrHealth::Owner', 'UCrHealth::CurrentHealth']);
 });
 
 test('TArray analysis keeps accepted live-step behavior with repeated identifiers', () => {
