@@ -811,6 +811,8 @@ Two header-only layers in the SDK's `include/` fill the requests above for you:
 
 `include/object_ref_map.h` builds on `plugin_map.h` to make `ObjectRef<T>::Get()` also refuse
 unreachable objects: see [Keeping a UObject across ticks](README.md#keeping-a-uobject-across-ticks).
+Don't release a plugin that calls `ObjectRefMap::Resolve` until the published version map has
+`FUObjectItem::Unreachable` for game clients: released loaders would otherwise show "PLUGIN FEATURES OFF".
 
 #### Worked example: read a member and run on a later game build
 
