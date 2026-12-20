@@ -809,6 +809,9 @@ Two header-only layers in the SDK's `include/` fill the requests above for you:
   header's `kBuiltCL` is not your Game-SDK's `PLUGIN_GAME_BUILT_CL`, unless `PLUGIN_GAME_BUILT_CL` is 0
   (no build known), where the check passes.
 
+`include/object_ref_map.h` builds on `plugin_map.h` to make `ObjectRef<T>::Get()` also refuse
+unreachable objects: see [Keeping a UObject across ticks](README.md#keeping-a-uobject-across-ticks).
+
 #### Worked example: read a member and run on a later game build
 
 This is the normal way to use a game value: ask the loader for it on the running build, and declare

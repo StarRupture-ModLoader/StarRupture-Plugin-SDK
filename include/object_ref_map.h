@@ -1,6 +1,7 @@
 #pragma once
 #include <plugin_interface.h>
 #include <Basic.hpp>
+#include <CoreUObject_classes.hpp>
 #include <plugin_map.h>
 #include <object_ref.h>
 
@@ -14,6 +15,9 @@
 // Get() works as it did. The loader then reports the feature below as off and
 // the plugin still loads. Needs plugin interface 73 (plugin_map.h, which this
 // header includes, calls the v73 DeclareFeature).
+//
+// The loader lists the check as a feature, but a server turning that feature
+// off does not stop Get() checking: skipping it is never the safer choice.
 namespace ObjectRefMap
 {
     // Get() reads the slot through these; without them it would silently not look.
@@ -23,6 +27,11 @@ namespace ObjectRefMap
     // True when Get() now checks.
     inline bool Resolve(IPluginHookScanner* scanner, const IPluginSelf* self)
     {
+        // Another module of this DLL may have called already, and the loader
+        // refuses a second declaration of the feature.
+        if (ObjectRefDetail::unreachableBit.load(std::memory_order_relaxed) != 0)
+            return true;
+
         static PluginMap::Feature feature{ "object-ref-check", "Extra check on remembered game objects",
             { "FUObjectItem::Unreachable" }, {} };
         PluginBitField field{ { "FUObjectItem::Unreachable", "FUObjectItem", "Unreachable",

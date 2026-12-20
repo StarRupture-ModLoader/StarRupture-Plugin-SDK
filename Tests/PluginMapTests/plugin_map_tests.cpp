@@ -111,6 +111,11 @@ static void TestObjectRefResolve()
 		&& std::strcmp(g_lastRequest.member, "Unreachable") == 0, "the request names the loader's row");
 	Check(g_lastRequest.flags == (PLUGIN_FIELD_NATIVE | PLUGIN_FIELD_BITFIELD), "a native bitfield");
 	Check(g_lastRequest.size == 1 && g_lastRequest.builtOffset == -1, "one byte, no compiled offset");
+
+	// The loader refuses a repeated feature id.
+	g_declares = false;
+	Check(ObjectRefMap::Resolve(&scanner, nullptr), "a second call still reports that Get() checks");
+	g_declares = true;
 }
 
 // A row as the loader would have filled it in.
