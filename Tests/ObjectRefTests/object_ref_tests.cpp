@@ -29,10 +29,7 @@ static UClass g_classA, g_classB;
 // Puts obj in slot `index` of the fake table.
 static void Place(UObject& obj, int32 index, UClass* cls)
 {
-	auto& slots = UObject::GObjects->Slots;
-	if (static_cast<int32>(slots.size()) <= index)
-		slots.resize(index + 1, nullptr);
-	slots[index] = &obj;
+	UObject::GObjects->Slot(index) = { &obj };
 	obj.Index = index;
 	obj.Class = cls;
 	obj.Flags = EObjectFlags::NoFlags;
@@ -67,13 +64,13 @@ int main()
 		Place(a, 5, &g_classA);
 		ObjectRef<UActor> ref(&a);
 
-		UObject::GObjects->Slots[5] = &b;
+		UObject::GObjects->Slot(5).Object = &b;
 		Check(ref.Get() == nullptr, "slot now holds another object: null");
 
-		UObject::GObjects->Slots[5] = nullptr;
+		UObject::GObjects->Slot(5).Object = nullptr;
 		Check(ref.Get() == nullptr, "slot cleared: null");
 
-		UObject::GObjects->Slots[5] = &a;
+		UObject::GObjects->Slot(5).Object = &a;
 		Check(ref.Get() == &a, "slot holds the object again: returned");
 
 		// The same address reused for a new object of another class.
@@ -113,6 +110,31 @@ int main()
 		ObjectRef<UActor> ref(&a);
 		a.Flags = static_cast<EObjectFlags>(0x4);
 		Check(ref.Get() == &a, "unrelated flag: still live");
+	}
+
+	printf("unreachable slots\n");
+	{
+		// Byte 0xB, bit 0x10 of the slot: bit 0x10000000 of the flags at 0x8.
+		constexpr int32 kByte = 0xB - static_cast<int32>(offsetof(FUObjectItem, Pad_8));
+		UActor a, b;
+		Place(a, 2, &g_classA);
+		Place(b, 14, &g_classA);   // in a later chunk
+		ObjectRef<UActor> ra(&a), rb(&b);
+		uint8_t& flagsA = UObject::GObjects->Slot(2).Pad_8[kByte];
+		uint8_t& flagsB = UObject::GObjects->Slot(14).Pad_8[kByte];
+
+		flagsA = 0x10;
+		Check(ra.Get() == &a, "not resolved: the slot is not read");
+
+		ObjectRefDetail::unreachableBit = (0xB << 8) | 0x10;
+		Check(ra.Get() == nullptr, "unreachable: null");
+		Check(rb.Get() == &b, "another slot: still live");
+		flagsB = 0x10;
+		Check(rb.Get() == nullptr, "unreachable in a later chunk: null");
+		flagsA = 0xEF;
+		Check(ra.Get() == &a, "every other bit of the byte: still live");
+		ObjectRefDetail::unreachableBit = 0;
+		Check(rb.Get() == &b, "cleared: the slot is not read");
 	}
 
 	printf("copy and compare\n");

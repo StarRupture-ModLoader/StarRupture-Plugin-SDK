@@ -39,6 +39,14 @@ namespace SDK
 		Struct = 0x0000000000000010,
 	};
 
+	enum class EObjectFlags : uint32
+	{
+		NoFlags = 0x00000000,
+		BeginDestroyed = 0x00008000,
+		FinishDestroyed = 0x00010000,
+		MirroredGarbage = 0x40000000,
+	};
+
 	// A game TArray: the data pointer, then Num and Max.
 	template <typename ArrayElementType>
 	class TArray
@@ -104,16 +112,35 @@ namespace SDK
 	class UClass;
 	class UObject;
 
+	struct FUObjectItem
+	{
+		UObject* Object;
+		uint8_t  Pad_8[0x10];
+	};
+
+	class TUObjectArray
+	{
+	public:
+		static constexpr int32 ElementsPerChunk = 0x10000;
+		FUObjectItem** GetDecrytedObjPtr() const { return nullptr; }
+		UObject* GetByIndex(int32) const { return nullptr; }
+	};
+
 	class TUObjectArrayWrapper
 	{
 	public:
 		std::vector<UObject*> Objects;
+		TUObjectArray Array;
+		TUObjectArray* operator->() { return &Array; }
 		void InitManually(void*) {}
 	};
 
 	class UObject
 	{
 	public:
+		int32           Index = -1;
+		UClass*         Class = nullptr;
+		EObjectFlags    Flags = EObjectFlags::NoFlags;
 		FName           Name;
 		EClassCastFlags CastFlags = EClassCastFlags::None;
 

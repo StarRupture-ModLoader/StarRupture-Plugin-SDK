@@ -5,6 +5,7 @@
 #include <Basic.hpp>
 #include <plugin_interface.h>
 #include <plugin_map.h>
+#include <object_ref_map.h>
 
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,68 @@ static bool FakeResolveField(const IPluginSelf*, const PluginFieldRequest* reque
 	result->size = g_reflectedSize;
 	result->boolMask = 0;
 	return true;
+}
+
+// ---- ObjectRefMap::Resolve ----
+
+static PluginFieldResult g_fieldAnswer{};
+static bool              g_fieldResolves = true;
+static bool              g_declares = true;
+static std::string       g_declaredKey;
+
+static bool AnswerField(const IPluginSelf*, const PluginFieldRequest* request, PluginFieldResult* result)
+{
+	g_lastRequest = *request;
+	*result = g_fieldAnswer;
+	return g_fieldResolves;
+}
+
+static bool FakeDeclareFeature(const IPluginSelf*, const PluginFeatureDesc* desc)
+{
+	g_declaredKey = desc->keyCount == 1 ? desc->keys[0] : "";
+	return g_declares;
+}
+
+static void TestObjectRefResolve()
+{
+	printf("ObjectRefMap::Resolve\n");
+	IPluginHookScanner scanner{};
+	scanner.ResolveField = &AnswerField;
+	scanner.DeclareFeature = &FakeDeclareFeature;
+
+	// Each refusal leaves Get() as it was.
+	const auto Refused = [&](int32_t offset, uint8_t mask, const char* what)
+	{
+		g_fieldAnswer = {};
+		g_fieldAnswer.offset = offset;
+		g_fieldAnswer.boolMask = mask;
+		Check(!ObjectRefMap::Resolve(&scanner, nullptr) && ObjectRefDetail::unreachableBit == 0, what);
+	};
+
+	g_declares = false;
+	g_lastRequest = {};
+	Refused(0xB, 0x10, "feature refused: nothing stored");
+	Check(g_lastRequest.key == nullptr, "and the key is not asked for, so a miss cannot refuse the plugin");
+	g_declares = true;
+	g_fieldResolves = false;
+	Refused(0xB, 0x10, "no row: nothing stored");
+	g_fieldResolves = true;
+	Refused(-1, 0x10, "no offset: nothing stored");
+	Refused(0x18, 0x10, "offset past the slot: nothing stored");
+	Refused(0xB, 0, "no bit: nothing stored");
+	Refused(0xB, 0x30, "two bits: nothing stored");
+
+	g_fieldAnswer = {};
+	g_fieldAnswer.offset = 0xB;
+	g_fieldAnswer.boolMask = 0x10;
+	Check(ObjectRefMap::Resolve(&scanner, nullptr), "one bit in the slot resolves");
+	Check(ObjectRefDetail::unreachableBit == ((0xB << 8) | 0x10), "offset and mask are stored for Get()");
+	Check(g_declaredKey == "FUObjectItem::Unreachable", "the feature lists the key");
+	Check(std::strcmp(g_lastRequest.key, "FUObjectItem::Unreachable") == 0
+		&& std::strcmp(g_lastRequest.className, "FUObjectItem") == 0
+		&& std::strcmp(g_lastRequest.member, "Unreachable") == 0, "the request names the loader's row");
+	Check(g_lastRequest.flags == (PLUGIN_FIELD_NATIVE | PLUGIN_FIELD_BITFIELD), "a native bitfield");
+	Check(g_lastRequest.size == 1 && g_lastRequest.builtOffset == -1, "one byte, no compiled offset");
 }
 
 // A row as the loader would have filled it in.
@@ -886,6 +949,7 @@ int main()
 	TestWalkFailsClosed();
 	TestStrideIsLive();
 	TestWorld();
+	TestObjectRefResolve();
 
 	printf("%d checks, %d failed\n", g_checks, g_failed);
 	return g_failed ? 1 : 0;

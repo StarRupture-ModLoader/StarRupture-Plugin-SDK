@@ -20,16 +20,45 @@ namespace SDK
 	class UClass;
 	class UObject;
 
-	// One slot per index, like TUObjectArray::GetByIndex.
+	// A slot: the object and the collector's flags, laid out as the engine's.
+	struct FUObjectItem
+	{
+		UObject* Object = nullptr;
+		uint8_t  Pad_8[0x10] = {};
+	};
+
+	// Chunked like TUObjectArray, with small chunks so a test can cross one.
 	class TUObjectArray
 	{
 	public:
-		std::vector<UObject*> Slots;
+		static constexpr int32 ElementsPerChunk = 4;
+
+		std::vector<std::vector<FUObjectItem>> Chunks;
+		std::vector<FUObjectItem*>             ChunkPointers;
+
+		// The slot, growing the table to hold it.
+		FUObjectItem& Slot(const int32 Index)
+		{
+			while (static_cast<int32>(Chunks.size()) <= Index / ElementsPerChunk)
+			{
+				Chunks.emplace_back(ElementsPerChunk);
+				ChunkPointers.clear();
+				for (auto& chunk : Chunks)
+					ChunkPointers.push_back(chunk.data());
+			}
+			return Chunks[Index / ElementsPerChunk][Index % ElementsPerChunk];
+		}
+
+		FUObjectItem** GetDecrytedObjPtr() const
+		{
+			return const_cast<FUObjectItem**>(ChunkPointers.data());
+		}
+
 		UObject* GetByIndex(const int32 Index) const
 		{
-			if (Index < 0 || Index >= static_cast<int32>(Slots.size()))
+			if (Index < 0 || Index >= static_cast<int32>(Chunks.size()) * ElementsPerChunk)
 				return nullptr;
-			return Slots[Index];
+			return ChunkPointers[Index / ElementsPerChunk][Index % ElementsPerChunk].Object;
 		}
 	};
 

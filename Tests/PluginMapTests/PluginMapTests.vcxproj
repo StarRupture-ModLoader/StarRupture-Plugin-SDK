@@ -66,6 +66,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\include\plugin_map.h" />
+    <ClInclude Include="..\..\include\object_ref.h" />
+    <ClInclude Include="..\..\include\object_ref_map.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
