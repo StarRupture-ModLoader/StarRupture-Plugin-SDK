@@ -32,6 +32,7 @@
 #include "plugin_interface.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -124,29 +125,37 @@ namespace PluginPresets
 			return m_loadFailed;
 		}
 
+		// Every name in group, in byte order. A name longer than 64
+		// characters is skipped (it stays in the file).
+		std::vector<std::string> Names(const char* group) const
+		{
+			std::vector<std::string> names;
+			if (!group)
+				return names;
+
+			std::lock_guard<std::mutex> lock(m_mutex);
+			for (const Entry& e : m_entries)
+				if (e.group == group && e.name.size() < static_cast<size_t>(kMaxNameLen))
+					names.push_back(e.name);
+
+			std::sort(names.begin(), names.end());
+			return names;
+		}
+
 		// Fills outNames with up to cap names in group, in byte order, and
 		// returns how many. A name longer than 64 characters is skipped (it
 		// stays in the file).
 		int ListNames(const char* group, char outNames[][kMaxNameLen], int cap) const
 		{
-			if (!group || !outNames || cap <= 0)
+			if (!outNames || cap <= 0)
 				return 0;
 
-			std::lock_guard<std::mutex> lock(m_mutex);
-			std::vector<const std::string*> names;
-			for (const Entry& e : m_entries)
-				if (e.group == group && e.name.size() < static_cast<size_t>(kMaxNameLen))
-					names.push_back(&e.name);
-
-			std::sort(names.begin(), names.end(),
-				[](const std::string* a, const std::string* b) { return *a < *b; });
-
 			int written = 0;
-			for (const std::string* n : names)
+			for (const std::string& n : Names(group))
 			{
 				if (written >= cap)
 					break;
-				snprintf(outNames[written], kMaxNameLen, "%s", n->c_str());
+				snprintf(outNames[written], kMaxNameLen, "%s", n.c_str());
 				++written;
 			}
 			return written;
@@ -641,6 +650,131 @@ namespace PluginPresets
 		bool m_backupChecked = false;
 	};
 
+	// Why a name typed for Save or Rename is refused.
+	enum class NameProblem
+	{
+		None,
+		Empty,      // nothing, or only spaces
+		Control,    // holds a control character (the file is line based)
+		Marker,     // holds "##", which the dropdown reads as an id marker
+		BuiltIn,    // the caller's isBuiltin says it is a built-in name
+		ListFull,   // a new name, and the group already has kMaxListed presets
+		Used        // already stored (Rename only; Save replaces it)
+	};
+
+	struct NameCheck
+	{
+		NameProblem problem = NameProblem::Empty;
+		std::string name;      // trimmed and cut to fit; the stored spelling when replaces
+		bool replaces = false; // name is already stored, so Save writes over it
+	};
+
+	// Checks a name typed for a preset. stored is every name in the group
+	// (Store::Names); for Rename leave out the preset being renamed. adding is
+	// true for Save, false for Rename: only a new entry can fill the list, and
+	// a name that is already stored is Used instead of replaces.
+	//
+	// The name is trimmed of spaces at both ends and cut to 64 bytes at a
+	// UTF-8 character boundary. Case is ignored (ASCII only) when looking for
+	// a stored name; an exact match wins, and the stored spelling is returned.
+	// Pure: no file, no ImGui, no game types.
+	template <typename IsBuiltinName>
+	inline NameCheck CheckName(const char* typed, const std::vector<std::string>& stored,
+		bool adding, IsBuiltinName isBuiltin)
+	{
+		NameCheck result;
+		std::string name = typed ? typed : "";
+
+		const size_t maxBytes = static_cast<size_t>(kMaxNameLen - 1);
+		if (name.size() > maxBytes)
+		{
+			size_t cut = maxBytes;
+			while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80)
+				--cut;
+			name.resize(cut);
+		}
+		const size_t first = name.find_first_not_of(' ');
+		if (first == std::string::npos)
+			return result; // Empty
+		name = name.substr(first, name.find_last_not_of(' ') - first + 1);
+		result.name = name;
+
+		if (std::any_of(name.begin(), name.end(),
+			[](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7F; }))
+		{
+			result.problem = NameProblem::Control;
+			return result;
+		}
+		if (name.find("##") != std::string::npos)
+		{
+			result.problem = NameProblem::Marker;
+			return result;
+		}
+		if (isBuiltin(name.c_str()))
+		{
+			result.problem = NameProblem::BuiltIn;
+			return result;
+		}
+
+		auto sameIgnoringCase = [&](const std::string& other)
+		{
+			return other.size() == name.size() && std::equal(name.begin(), name.end(), other.begin(),
+				[](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
+		};
+		const std::string* match = nullptr;
+		for (const std::string& other : stored)
+		{
+			if (other == name)
+			{
+				match = &other;
+				break;
+			}
+			if (!match && sameIgnoringCase(other))
+				match = &other;
+		}
+
+		if (match)
+		{
+			result.name = *match;
+			result.replaces = adding;
+			result.problem = adding ? NameProblem::None : NameProblem::Used;
+			return result;
+		}
+		result.problem = (adding && stored.size() >= static_cast<size_t>(kMaxListed))
+			? NameProblem::ListFull : NameProblem::None;
+		return result;
+	}
+
+	// The line to show a player for a refused name (empty for None, and for
+	// Used on Save, which is not an error there).
+	inline void DescribeNameProblem(const NameCheck& check, char* out, int cap)
+	{
+		out[0] = '\0';
+		switch (check.problem)
+		{
+		case NameProblem::Empty:
+			snprintf(out, cap, "A preset needs a name.");
+			break;
+		case NameProblem::Control:
+			snprintf(out, cap, "A name can't contain control characters.");
+			break;
+		case NameProblem::Marker:
+			snprintf(out, cap, "A name can't contain \"##\".");
+			break;
+		case NameProblem::BuiltIn:
+			snprintf(out, cap, "\"%s\" is a built-in preset name.", check.name.c_str());
+			break;
+		case NameProblem::ListFull:
+			snprintf(out, cap, "This page already has %d presets. Delete one or save over one.", kMaxListed);
+			break;
+		case NameProblem::Used:
+			snprintf(out, cap, "\"%s\" is already used.", check.name.c_str());
+			break;
+		case NameProblem::None:
+			break;
+		}
+	}
+
 	// Loads the stored preset over the live values and applies it: the one
 	// body behind picking a preset in the dropdown and stepping to one with a
 	// hotkey. Returns false if the preset is gone.
@@ -656,11 +790,11 @@ namespace PluginPresets
 	}
 
 	// Kept per group between frames: which saved preset is selected, and what
-	// the rename field and message line are showing.
+	// the Save popup, the rename field and the message line are showing.
 	struct RowState
 	{
 		char selected[kMaxNameLen] = {};
-		char overwriteTarget[kMaxNameLen] = {}; // the name the open save-over question is about
+		char saveBuf[kMaxNameLen] = {};         // the name field of the open Save popup
 		char deleteTarget[kMaxNameLen] = {};    // the name the open Delete question is about
 		bool renaming = false;
 		char renameBuf[kMaxNameLen] = {};
@@ -703,14 +837,17 @@ namespace PluginPresets
 	//        ones is selected, so Save over it works at once (e.g. after a
 	//        restart). Checked only when the live values change; not after an
 	//        explicit "(none)" until a preset is applied.
-	//  Save, a saved preset selected: asks "You're saving over <name>.
-	//        Continue?" and on Continue rewrites only that entry.
+	//  Save: opens a "Save preset" popup with a name field. It starts with the
+	//        selected preset's name, or with computeSuggest's base made unique
+	//        ("Custom", "Custom 2") when nothing is selected. A new name adds an
+	//        entry and selects it. A name already stored (any case) shows "This
+	//        replaces <name>." and the button reads "Save over <name>"; it
+	//        rewrites only that entry and keeps the stored keys the live values
+	//        do not supply. CheckName decides what a name may be.
 	//  The dropdown's "(none)" item clears the selection. A plugin that applies
 	//        one of its own built-in presets (a button or a hotkey) should call
-	//        RowState::ClearSelection() so the next Save adds a new entry.
-	//  Save, nothing selected (or a name that is a built-in): adds a new entry
-	//        named computeSuggest's base, made unique ("Custom", "Custom 2").
-	//  Rename / Delete: as before (Delete asks first).
+	//        RowState::ClearSelection() so the next Save starts from a new name.
+	//  Rename: the same name check. Delete: asks first.
 	//  When the store is read-only each of the three shows a message instead.
 	//
 	// fields is scratch of fieldCount entries. Callables:
@@ -793,8 +930,8 @@ namespace PluginPresets
 			ui->EndCombo();
 		}
 
-		char overwritePopupId[80];
-		snprintf(overwritePopupId, sizeof(overwritePopupId), "Overwrite preset?##%s", group);
+		char savePopupId[80];
+		snprintf(savePopupId, sizeof(savePopupId), "Save preset##%s", group);
 
 		ui->SameLine(0.0f, -1.0f);
 		if (ui->SmallButton("Save"))
@@ -803,56 +940,66 @@ namespace PluginPresets
 			{
 				setError(kReadOnlyMsg);
 			}
-			else if (state.selected[0] && !isBuiltin(state.selected))
-			{
-				state.errorMsg[0] = '\0';
-				snprintf(state.overwriteTarget, sizeof(state.overwriteTarget), "%s", state.selected);
-				ui->OpenPopup(overwritePopupId, 0);
-			}
 			else
 			{
-				char base[kMaxNameLen];
-				computeSuggest(base, sizeof(base));
-				char suggested[kMaxNameLen];
-				store.SuggestName(group, base, suggested, sizeof(suggested));
-
-				getLive(fields);
-				if (store.Save(group, suggested, fields, fieldCount))
+				state.errorMsg[0] = '\0';
+				if (state.selected[0] && !isBuiltin(state.selected))
 				{
-					snprintf(state.selected, sizeof(state.selected), "%s", suggested);
+					snprintf(state.saveBuf, sizeof(state.saveBuf), "%s", state.selected);
+				}
+				else
+				{
+					char base[kMaxNameLen];
+					computeSuggest(base, sizeof(base));
+					store.SuggestName(group, base, state.saveBuf, sizeof(state.saveBuf));
+				}
+				ui->OpenPopup(savePopupId, 0);
+			}
+		}
+
+		if (ui->BeginPopupModal(savePopupId, nullptr, PluginWindowFlags_AlwaysAutoResize))
+		{
+			if (ui->IsWindowAppearing())
+				ui->SetKeyboardFocusHere(0);
+			ui->InputText("##savename", state.saveBuf, sizeof(state.saveBuf));
+
+			const NameCheck check = CheckName(state.saveBuf, store.Names(group), true, isBuiltin);
+			char problem[128];
+			DescribeNameProblem(check, problem, sizeof(problem));
+			if (problem[0])
+				ui->TextColored(1.0f, 0.4f, 0.4f, 1.0f, problem);
+			else if (check.replaces)
+			{
+				char note[kMaxNameLen + 32];
+				snprintf(note, sizeof(note), "This replaces %s.", check.name.c_str());
+				ui->Text(note);
+			}
+			ui->Spacing();
+
+			char saveLabel[kMaxNameLen + 32];
+			if (check.replaces)
+				snprintf(saveLabel, sizeof(saveLabel), "Save over %s###savebutton", check.name.c_str());
+			else
+				snprintf(saveLabel, sizeof(saveLabel), "Save###savebutton");
+			ui->BeginDisabled(check.problem != NameProblem::None);
+			if (ui->SmallButton(saveLabel))
+			{
+				getLive(fields);
+				if (store.Save(group, check.name.c_str(), fields, fieldCount, check.replaces))
+				{
+					snprintf(state.selected, sizeof(state.selected), "%s", check.name.c_str());
+					state.pickedNone = false;
 					state.errorMsg[0] = '\0';
 				}
 				else
 				{
 					setError("Could not save -- presets file unavailable.");
 				}
-			}
-		}
-
-		if (ui->BeginPopupModal(overwritePopupId, nullptr, PluginWindowFlags_AlwaysAutoResize))
-		{
-			char question[kMaxNameLen + 48];
-			snprintf(question, sizeof(question), "You're saving over %s. Continue?", state.overwriteTarget);
-			ui->Text(question);
-			ui->Spacing();
-			if (ui->SmallButton("Continue##overwrite"))
-			{
-				if (!store.Exists(group, state.overwriteTarget))
-				{
-					setError("That preset no longer exists, so nothing was saved.");
-				}
-				else
-				{
-					getLive(fields);
-					if (store.Save(group, state.overwriteTarget, fields, fieldCount, true))
-						state.errorMsg[0] = '\0';
-					else
-						setError("Could not save -- presets file unavailable.");
-				}
 				ui->CloseCurrentPopup();
 			}
+			ui->EndDisabled();
 			ui->SameLine(0.0f, -1.0f);
-			if (ui->SmallButton("Cancel##overwrite"))
+			if (ui->SmallButton("Cancel##save"))
 				ui->CloseCurrentPopup();
 			ui->EndPopup();
 		}
@@ -926,17 +1073,16 @@ namespace PluginPresets
 			ui->SameLine(0.0f, -1.0f);
 			if (ui->SmallButton("OK##rename"))
 			{
-				if (!state.renameBuf[0])
+				std::vector<std::string> others = store.Names(group);
+				others.erase(std::remove(others.begin(), others.end(), std::string(state.selected)), others.end());
+				const NameCheck check = CheckName(state.renameBuf, others, false, isBuiltin);
+				if (check.problem != NameProblem::None)
 				{
-					setError("A preset needs a name.");
+					DescribeNameProblem(check, state.errorMsg, sizeof(state.errorMsg));
 				}
-				else if (isBuiltin(state.renameBuf))
+				else if (store.Rename(group, state.selected, check.name.c_str()))
 				{
-					snprintf(state.errorMsg, sizeof(state.errorMsg), "\"%s\" is a built-in preset name.", state.renameBuf);
-				}
-				else if (store.Rename(group, state.selected, state.renameBuf))
-				{
-					snprintf(state.selected, sizeof(state.selected), "%s", state.renameBuf);
+					snprintf(state.selected, sizeof(state.selected), "%s", check.name.c_str());
 					state.renaming = false;
 					state.errorMsg[0] = '\0';
 				}
@@ -946,7 +1092,7 @@ namespace PluginPresets
 				}
 				else
 				{
-					snprintf(state.errorMsg, sizeof(state.errorMsg), "\"%s\" is already used.", state.renameBuf);
+					setError("Could not rename -- presets file unavailable.");
 				}
 			}
 

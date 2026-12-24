@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <thread>
@@ -151,8 +152,10 @@ namespace Fake
 	static std::vector<std::string> texts;
 	static std::string currentPopup;
 	static std::string comboPick;              // item to pick when the combo opens
+	static std::map<std::string, std::string> typed; // text a field takes the next time it is drawn
+	static bool disabled = false;
 
-	static bool SmallButton(const char* label) { return clicks.erase(label) > 0; }
+	static bool SmallButton(const char* label) { return !disabled && clicks.erase(label) > 0; }
 	static void OpenPopup(const char* id, int) { openPopups.insert(id); }
 	static bool BeginPopupModal(const char* id, bool*, int)
 	{
@@ -173,7 +176,19 @@ namespace Fake
 	static void NopStr(const char*) {}
 	static void NopFloat(float) {}
 	static void NopSame(float, float) {}
-	static bool NopInput(const char*, char*, size_t) { return false; }
+	static bool InputText(const char* label, char* buf, size_t size)
+	{
+		auto it = typed.find(label);
+		if (it == typed.end())
+			return false;
+		snprintf(buf, size, "%s", it->second.c_str());
+		typed.erase(it);
+		return true;
+	}
+	static void BeginDisabled(bool d) { disabled = d; }
+	static void EndDisabled() { disabled = false; }
+	static bool False0() { return false; }
+	static void NopInt(int) {}
 
 	static IModLoaderImGui Make()
 	{
@@ -192,16 +207,18 @@ namespace Fake
 		ui.Spacing = Nop0;
 		ui.PopID = Nop0;
 		ui.AlignTextToFramePadding = Nop0;
-		ui.EndDisabled = Nop0;
-		ui.BeginDisabled = NopBool;
+		ui.EndDisabled = EndDisabled;
+		ui.BeginDisabled = BeginDisabled;
+		ui.IsWindowAppearing = False0;
+		ui.SetKeyboardFocusHere = NopInt;
 		ui.PushIDStr = NopStr;
 		ui.SetNextItemWidth = NopFloat;
 		ui.SameLine = NopSame;
-		ui.InputText = NopInput;
+		ui.InputText = InputText;
 		return ui;
 	}
 
-	static void Reset() { clicks.clear(); openPopups.clear(); texts.clear(); currentPopup.clear(); comboPick.clear(); }
+	static void Reset() { clicks.clear(); openPopups.clear(); texts.clear(); currentPopup.clear(); comboPick.clear(); typed.clear(); disabled = false; }
 	static bool Said(const char* t) { for (const std::string& s : texts) if (s == t) return true; return false; }
 }
 
@@ -221,6 +238,19 @@ static void Frame(Store& store, RowState& state)
 	IModLoaderImGui ui = Fake::Make();
 	Field fields[2] = { { "speedPerSec", 0 }, { "boostMultiplier", 0 } };
 	RenderSavedRow(&ui, store, "speed", "Speed", fields, 2, GetLive, ApplyFields, IsBuiltin, SuggestBase, state);
+}
+
+// Presses Save, types name into the popup's field when it is not null, then
+// presses the popup's button (its label, e.g. "Save###savebutton").
+static void SaveThroughPopup(Store& store, RowState& state, const char* name, const char* button)
+{
+	Fake::Reset();
+	Fake::clicks.insert("Save");
+	Frame(store, state);
+	if (name)
+		Fake::typed["##savename"] = name;
+	Fake::clicks.insert(button);
+	Frame(store, state);
 }
 
 // The text of fixture with section [group:name] replaced by body.
@@ -440,7 +470,7 @@ int main(int argc, char** argv)
 		Check(!s2.IsReadOnly(), "comments and blank lines are understood");
 	}
 
-	// The row: overwrite confirmation, new entry, built-ins, read-only message.
+	// The row: the Save popup, new entry, built-ins, read-only message.
 	{
 		Sandbox sb(kFixture);
 		Store store;
@@ -453,90 +483,105 @@ int main(int argc, char** argv)
 		Frame(store, state);
 		Check(strcmp(state.selected, "Fast Mode") == 0 && g_applied[0] == 4000.0f && g_applied[1] == 3.5f, "picking a preset selects and applies it");
 
-		// Save with a user preset selected: a confirmation, nothing written yet.
+		// Save with a saved preset selected: the popup starts on its name, nothing written yet.
 		Fake::Reset();
 		Fake::clicks.insert("Save");
 		Frame(store, state);
-		Check(Fake::openPopups.count("Overwrite preset?##Speed") == 1, "Save with a saved preset selected opens the overwrite popup");
+		Check(Fake::openPopups.count("Save preset##Speed") == 1, "Save opens the Save preset popup");
 		Frame(store, state);
-		Check(Fake::Said("You're saving over Fast Mode. Continue?"), "which asks the question with the name");
+		Check(strcmp(state.saveBuf, "Fast Mode") == 0, "which starts on the selected preset's name");
+		Check(Fake::Said("This replaces Fast Mode."), "and says it replaces that preset");
 		Check(ReadBytes(sb.file) == kFixture, "and writes nothing yet");
 
-		Fake::clicks.insert("Cancel##overwrite");
+		Fake::clicks.insert("Cancel##save");
 		Frame(store, state);
 		Frame(store, state);
 		Check(Fake::openPopups.empty() && ReadBytes(sb.file) == kFixture, "Cancel closes it and writes nothing");
 
-		// Continue rewrites only that entry.
-		Fake::clicks.insert("Save");
-		Frame(store, state);
-		Fake::clicks.insert("Continue##overwrite");
-		Frame(store, state);
+		// Save over rewrites only that entry.
+		SaveThroughPopup(store, state, nullptr, "Save over Fast Mode###savebutton");
 		const std::string expected = ReplaceSection(kFixture, "[Speed:Fast Mode]\r\n",
 			"speedPerSec=111.000000\r\nboostMultiplier=2.500000\r\nacceleration=9000.000000\r\ndeceleration=0.250000\r\n");
-		Check(ReadBytes(sb.file) == expected, "Continue rewrites only the selected entry and keeps the stored keys the live set lacks");
-		Check(strcmp(state.selected, "Fast Mode") == 0, "and keeps it selected");
+		Check(ReadBytes(sb.file) == expected, "Save over rewrites only the selected entry and keeps the stored keys the live set lacks");
+		Check(strcmp(state.selected, "Fast Mode") == 0 && Fake::openPopups.empty(), "and keeps it selected and closes the popup");
 
-		// Nothing selected: a new auto-named entry. (A boost no saved preset has, so the row
-		// does not pick one by itself.)
+		// Nothing selected: the popup starts on the suggested name. (A boost no saved preset has,
+		// so the row does not pick one by itself.)
 		g_live[1] = 9.0f;
 		RowState fresh;
 		g_suggest = "Custom";
-		Fake::Reset();
-		Fake::clicks.insert("Save");
-		Frame(store, fresh);
-		Check(Fake::openPopups.empty(), "Save with nothing selected asks nothing");
-		Check(strcmp(fresh.selected, "Custom") == 0 && store.Exists("Speed", "Custom"), "and adds Custom");
+		SaveThroughPopup(store, fresh, nullptr, "Save###savebutton");
+		Check(strcmp(fresh.selected, "Custom") == 0 && store.Exists("Speed", "Custom"), "Save with nothing selected adds the suggested name");
 
-		// The same row state again: Save now asks to overwrite Custom, and
-		// choosing "(none)" first gets a second new entry.
-		Fake::clicks.insert("Save");
-		Frame(store, fresh);
-		Check(Fake::openPopups.count("Overwrite preset?##Speed") == 1, "a second Save on the same row asks to overwrite");
-		Fake::Reset();
-		Fake::clicks.insert("Cancel##overwrite");
-		Frame(store, fresh);
-		Frame(store, fresh);
+		// A typed name is saved and selected.
+		SaveThroughPopup(store, fresh, "  My Run  ", "Save###savebutton");
+		Check(strcmp(fresh.selected, "My Run") == 0 && store.Exists("Speed", "My Run"), "a typed name is trimmed, saved and selected");
+		Check(ReadBytes(sb.file).find("[Speed:My Run]\r\nspeedPerSec=111.000000\r\nboostMultiplier=9.000000\r\n\r\n") != std::string::npos,
+			"in the usual file format");
+
+		// A name in another case is the same preset: it is replaced, the stored spelling kept.
+		SaveThroughPopup(store, fresh, "my run", "Save over My Run###savebutton");
+		Check(store.Exists("Speed", "My Run") && !store.Exists("Speed", "my run") && strcmp(fresh.selected, "My Run") == 0,
+			"a name in another case replaces the stored one and keeps its spelling");
+
+		// Empty, built-in and ## names: the button is disabled, a line says why, nothing is written.
+		{
+			const std::string before = ReadBytes(sb.file);
+			RowState st;
+			const struct { const char* typed; const char* line; } refused[] = {
+				{ "", "A preset needs a name." },
+				{ "   ", "A preset needs a name." },
+				{ "Normal", "\"Normal\" is a built-in preset name." },
+				{ "a##b", "A name can't contain \"##\"." },
+			};
+			for (const auto& r : refused)
+			{
+				Fake::Reset();
+				Fake::clicks.insert("Save");
+				Frame(store, st);
+				Fake::typed["##savename"] = r.typed;
+				Fake::clicks.insert("Save###savebutton");
+				Frame(store, st);
+				Frame(store, st);
+				Check(Fake::Said(r.line), "a refused name says why");
+				Check(ReadBytes(sb.file) == before && !Fake::openPopups.empty(), "and the disabled button writes nothing");
+			}
+			Fake::Reset();
+		}
+
+		// The same row state again: Save now starts on Custom, and choosing "(none)" first gets a
+		// second new entry.
 		Fake::Reset();
 		Fake::comboPick = "(none)##nosel";
 		Frame(store, fresh);
 		Check(fresh.selected[0] == '\0', "picking (none) clears the selection");
-		Fake::clicks.insert("Save");
-		Frame(store, fresh);
-		Check(Fake::openPopups.empty() && strcmp(fresh.selected, "Custom 2") == 0 && store.Exists("Speed", "Custom 2"),
+		SaveThroughPopup(store, fresh, nullptr, "Save###savebutton");
+		Check(strcmp(fresh.selected, "Custom 2") == 0 && store.Exists("Speed", "Custom 2"),
 			"and the next Save on the same row state adds Custom 2");
 
-		// The overwrite question is about the name it was opened for, even if the
-		// selection moves, or the entry vanishes, before Continue.
+		// A name typed over the selection's: the popup saves the typed name, not the selection.
 		{
 			RowState st;
 			snprintf(st.selected, sizeof(st.selected), "%s", "Custom");
-			Fake::Reset();
-			Fake::clicks.insert("Save");
-			Frame(store, st);
-			Frame(store, st);
-			Check(Fake::Said("You're saving over Custom. Continue?"), "the question names the entry it was opened for");
-			snprintf(st.selected, sizeof(st.selected), "%s", "Custom 2"); // a hotkey moved the selection
 			g_live[0] = 222.0f;
-			Fake::clicks.insert("Continue##overwrite");
-			Frame(store, st);
+			SaveThroughPopup(store, st, "Custom 2", "Save over Custom 2###savebutton");
 			g_live[0] = 111.0f;
 			const std::string after = ReadBytes(sb.file);
-			Check(after.find("[Speed:Custom]\r\nspeedPerSec=222.000000\r\n") != std::string::npos
-				&& after.find("[Speed:Custom 2]\r\nspeedPerSec=111.000000\r\n") != std::string::npos,
-				"Continue saves over the entry the question named, not the moved selection");
+			Check(after.find("[Speed:Custom]\r\nspeedPerSec=111.000000\r\n") != std::string::npos
+				&& after.find("[Speed:Custom 2]\r\nspeedPerSec=222.000000\r\n") != std::string::npos
+				&& strcmp(st.selected, "Custom 2") == 0,
+				"Save over writes the entry named in the field, not the selection");
 
+			// An entry that vanishes while the popup is open: the name is simply new.
 			RowState gone;
 			snprintf(gone.selected, sizeof(gone.selected), "%s", "Custom 2");
 			Fake::Reset();
 			Fake::clicks.insert("Save");
 			Frame(store, gone);
 			store.Delete("Speed", "Custom 2");
-			const std::string beforeGone = ReadBytes(sb.file);
-			Fake::clicks.insert("Continue##overwrite");
+			Fake::clicks.insert("Save###savebutton");
 			Frame(store, gone);
-			Check(Fake::Said("That preset no longer exists, so nothing was saved.") && ReadBytes(sb.file) == beforeGone
-				&& !store.Exists("Speed", "Custom 2"), "a vanished target writes nothing and says so");
+			Check(store.Exists("Speed", "Custom 2"), "an entry deleted while the popup is open is saved again as a new one");
 		}
 
 		// The Delete question likewise keeps the name it was opened for.
@@ -558,8 +603,7 @@ int main(int argc, char** argv)
 		// A built-in preset in play: the suggested name carries its label; the built-in is never written.
 		RowState fresh3;
 		g_suggest = "Normal Custom";
-		Fake::clicks.insert("Save");
-		Frame(store, fresh3);
+		SaveThroughPopup(store, fresh3, nullptr, "Save###savebutton");
 		Check(store.Exists("Speed", "Normal Custom") && !store.Exists("Speed", "Normal"), "a built-in selection makes a new '<built-in> Custom' entry");
 
 		// A saved entry that happens to share a built-in's name is not overwritten either.
@@ -567,9 +611,8 @@ int main(int argc, char** argv)
 		Fake::comboPick = "Slow";
 		Frame(store, legacy);
 		g_suggest = "Slow Custom";
-		Fake::clicks.insert("Save");
 		const std::string beforeSlow = ReadBytes(sb.file);
-		Frame(store, legacy);
+		SaveThroughPopup(store, legacy, nullptr, "Save###savebutton");
 		Check(Fake::openPopups.empty() && store.Exists("Speed", "Slow Custom") && strcmp(legacy.selected, "Slow Custom") == 0,
 			"a selected name that is a built-in goes the new-entry way");
 		Check(ReadBytes(sb.file).find("[Speed:Slow]\r\nspeedPerSec=600.000000\r\nboostMultiplier=2.000000\r\nacceleration=1500.000000\r\ndeceleration=1500.000000\r\n\r\n") != std::string::npos
@@ -584,6 +627,142 @@ int main(int argc, char** argv)
 		Fake::clicks.insert("Delete##confirm");
 		Frame(store, state);
 		Check(!store.Exists("Speed", "Fast Mode") && state.selected[0] == '\0', "and then deletes");
+		g_live[1] = 2.5f;
+	}
+
+	// CheckName: one check per rule of the naming flow.
+	{
+		const std::vector<std::string> stored = { "Fast", "Mine", "Zed" };
+		auto check = [&](const char* typed, bool adding = true) { return CheckName(typed, stored, adding, IsBuiltin); };
+
+		Check(check("").problem == NameProblem::Empty, "an empty name is refused");
+		Check(check("    ").problem == NameProblem::Empty, "a name of only spaces is refused");
+		Check(check(nullptr).problem == NameProblem::Empty, "a null name is refused");
+
+		const NameCheck trimmed = check("  Brand new  ");
+		Check(trimmed.problem == NameProblem::None && trimmed.name == "Brand new" && !trimmed.replaces, "spaces at both ends are trimmed and a new name passes");
+
+		const NameCheck used = check("Mine");
+		Check(used.problem == NameProblem::None && used.replaces && used.name == "Mine", "a stored name replaces it on Save");
+		Check(check("Mine", false).problem == NameProblem::Used && !check("Mine", false).replaces, "and is Used on Rename");
+
+		const NameCheck cased = check("fAsT");
+		Check(cased.problem == NameProblem::None && cased.replaces && cased.name == "Fast", "the same name in another case replaces the stored one and returns its spelling");
+		Check(check("fAsT", false).problem == NameProblem::Used, "and is Used on Rename");
+
+		const std::vector<std::string> both = { "mine", "Mine" };
+		Check(CheckName("Mine", both, true, IsBuiltin).name == "Mine" && CheckName("MINE", both, true, IsBuiltin).name == "mine",
+			"with two spellings stored an exact match wins, else the first");
+
+		Check(check("Normal").problem == NameProblem::BuiltIn && check("Slow", false).problem == NameProblem::BuiltIn, "a built-in name is refused on Save and Rename");
+		Check(check("  Normal ").problem == NameProblem::BuiltIn, "even with spaces around it");
+
+		// 64 bytes, cut on a UTF-8 boundary.
+		const std::string ascii(70, 'a');
+		Check(check(ascii.c_str()).name == std::string(64, 'a'), "a long name is cut to 64 bytes");
+		const std::string twoByte = std::string(63, 'a') + "\xC3\xA9" + "tail"; // the e-acute starts at byte 63 and ends at 64
+		Check(check(twoByte.c_str()).name == std::string(63, 'a'), "a cut inside a two-byte character drops the whole character");
+		const std::string fits = std::string(62, 'a') + "\xC3\xA9" + "tail"; // the e-acute ends at byte 63
+		Check(check(fits.c_str()).name == std::string(62, 'a') + "\xC3\xA9" + "t", "a character that ends at the limit stays");
+		const std::string fourByte = std::string(62, 'a') + "\xF0\x9F\x98\x80"; // the emoji spans bytes 62 to 65
+		Check(check(fourByte.c_str()).name == std::string(62, 'a'), "a four-byte character that does not fit is dropped whole");
+		Check(check((std::string(63, 'a') + " b").c_str()).name == std::string(63, 'a'), "a space left at the end by the cut is trimmed");
+		Check(check(ascii.c_str()).name.size() < static_cast<size_t>(kMaxNameLen), "the result fits a name buffer");
+
+		Check(check("a\tb").problem == NameProblem::Control, "a tab is refused");
+		Check(check("a\x01" "b").problem == NameProblem::Control && check("a\x7F" "b").problem == NameProblem::Control && check("a\nb").problem == NameProblem::Control,
+			"control characters are refused");
+		Check(check("caf\xC3\xA9").problem == NameProblem::None, "UTF-8 text is not a control character");
+		Check(check("a##b").problem == NameProblem::Marker && check("a###b").problem == NameProblem::Marker && check("##").problem == NameProblem::Marker,
+			"## is refused");
+		Check(check("a#b").problem == NameProblem::None, "a single # is fine");
+		Check(check("a [b]: c=d % %s").problem == NameProblem::None, "[ ] : = and % are fine");
+
+		// The 16-per-page limit applies to a new name only.
+		std::vector<std::string> full;
+		for (int i = 0; i < kMaxListed; ++i)
+			full.push_back("P" + std::to_string(i));
+		Check(CheckName("New", full, true, IsBuiltin).problem == NameProblem::ListFull, "a new name is refused when the page holds 16");
+		Check(CheckName("P3", full, true, IsBuiltin).problem == NameProblem::None && CheckName("p3", full, true, IsBuiltin).replaces,
+			"but a name that replaces one is fine");
+		Check(CheckName("New", full, false, IsBuiltin).problem == NameProblem::None, "and Rename is never held back by the limit");
+		full.pop_back();
+		Check(CheckName("New", full, true, IsBuiltin).problem == NameProblem::None, "15 is still room for one more");
+
+		// The wording a player sees for a refused name.
+		char line[128];
+		DescribeNameProblem(check("Normal"), line, sizeof(line));
+		Check(strcmp(line, "\"Normal\" is a built-in preset name.") == 0, "the built-in wording is the Rename wording");
+		DescribeNameProblem(check("Mine", false), line, sizeof(line));
+		Check(strcmp(line, "\"Mine\" is already used.") == 0, "so is the used wording");
+		DescribeNameProblem(CheckName("New", std::vector<std::string>(kMaxListed, "x"), true, IsBuiltin), line, sizeof(line));
+		Check(strcmp(line, "This page already has 16 presets. Delete one or save over one.") == 0, "and the full page wording");
+	}
+
+	// Store::Names lists what the row's name check needs, including a 17th name ListNames cannot hold.
+	{
+		Sandbox sb("");
+		Store store;
+		store.LoadFile(sb.Path().c_str());
+		Field f[1] = { { "k", 1.0f } };
+		for (int i = 0; i < kMaxListed + 1; ++i)
+			store.Save("G", ("n" + std::to_string(100 + i)).c_str(), f, 1);
+		char listed[kMaxListed][kMaxNameLen];
+		Check(store.Names("G").size() == kMaxListed + 1 && store.ListNames("G", listed, kMaxListed) == kMaxListed, "Names lists every name, ListNames stops at its cap");
+		Check(store.Names("G").front() == "n100" && store.Names("none").empty() && store.Names(nullptr).empty(), "in byte order, per group");
+	}
+
+	// The row's Save popup refuses a new name on a full page, and Rename uses the same check.
+	{
+		Sandbox sb("");
+		Store store;
+		store.LoadFile(sb.Path().c_str());
+		Field f[1] = { { "speedPerSec", 1.0f } };
+		for (int i = 0; i < kMaxListed; ++i)
+			store.Save("Speed", ("P" + std::to_string(100 + i)).c_str(), f, 1);
+		const std::string before = ReadBytes(sb.file);
+		g_live[1] = 9.0f; // matches none
+		RowState st;
+		Fake::Reset();
+		Fake::clicks.insert("Save");
+		Frame(store, st);
+		Fake::typed["##savename"] = "One too many";
+		Fake::clicks.insert("Save###savebutton");
+		Frame(store, st);
+		Frame(store, st);
+		Check(Fake::Said("This page already has 16 presets. Delete one or save over one.") && ReadBytes(sb.file) == before, "a full page refuses a new name in the popup");
+		Fake::Reset();
+		Fake::clicks.insert("Save");
+		Frame(store, st);
+		Fake::typed["##savename"] = "p105";
+		Fake::clicks.insert("Save over P105###savebutton");
+		Frame(store, st);
+		Check(strcmp(st.selected, "P105") == 0, "but saving over one is fine");
+
+		// Rename through the row.
+		auto rename = [&](const char* to)
+		{
+			Fake::Reset();
+			Fake::clicks.insert("Rename");
+			Frame(store, st);
+			Fake::typed["##rename"] = to;
+			Fake::clicks.insert("OK##rename");
+			Frame(store, st);
+		};
+		rename("Normal");
+		Check(Fake::Said("\"Normal\" is a built-in preset name.") && store.Exists("Speed", "P105"), "Rename refuses a built-in name");
+		rename("P101");
+		Check(Fake::Said("\"P101\" is already used.") && store.Exists("Speed", "P105"), "and a used one");
+		rename("p101");
+		Check(Fake::Said("\"p101\" is already used.") && store.Exists("Speed", "P105"), "and a used one in another case");
+		rename("   ");
+		Check(Fake::Said("A preset needs a name.") && store.Exists("Speed", "P105"), "and an empty one");
+		rename("a##b");
+		Check(Fake::Said("A name can't contain \"##\".") && store.Exists("Speed", "P105"), "and ##");
+		rename("p105");
+		Check(store.Exists("Speed", "p105") && !store.Exists("Speed", "P105") && strcmp(st.selected, "p105") == 0, "but its own name in another case is allowed");
+		rename("  Fresh  ");
+		Check(store.Exists("Speed", "Fresh") && strcmp(st.selected, "Fresh") == 0 && !st.renaming, "and a free name is trimmed and taken");
 		g_live[1] = 2.5f;
 	}
 
@@ -720,9 +899,9 @@ int main(int argc, char** argv)
 			Fake::Reset();
 			Fake::clicks.insert("Save");
 			Frame(store, row);
-			Check(Fake::openPopups.count("Overwrite preset?##Speed") == 1, "Save after auto-select goes to the overwrite path");
+			Check(Fake::openPopups.count("Save preset##Speed") == 1, "Save after auto-select opens the Save popup");
 			Frame(store, row);
-			Check(Fake::Said("You're saving over B. Continue?"), "and names the auto-selected preset");
+			Check(Fake::Said("This replaces B."), "which starts on the auto-selected preset");
 			Fake::Reset();
 
 			Fake::comboPick = "(none)##nosel";
