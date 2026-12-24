@@ -172,7 +172,6 @@ namespace Fake
 	static bool Selectable(const char* label, bool) { return comboPick == label; }
 	static void EndCombo() { comboPick.clear(); }
 	static void Nop0() {}
-	static void NopBool(bool) {}
 	static void NopStr(const char*) {}
 	static void NopFloat(float) {}
 	static void NopSame(float, float) {}
@@ -601,6 +600,7 @@ int main(int argc, char** argv)
 		}
 
 		// A built-in preset in play: the suggested name carries its label; the built-in is never written.
+		g_live[1] = 7.0f; // matches no saved preset, so the row selects none
 		RowState fresh3;
 		g_suggest = "Normal Custom";
 		SaveThroughPopup(store, fresh3, nullptr, "Save###savebutton");
@@ -662,8 +662,8 @@ int main(int argc, char** argv)
 		Check(check(ascii.c_str()).name == std::string(64, 'a'), "a long name is cut to 64 bytes");
 		const std::string twoByte = std::string(63, 'a') + "\xC3\xA9" + "tail"; // the e-acute starts at byte 63 and ends at 64
 		Check(check(twoByte.c_str()).name == std::string(63, 'a'), "a cut inside a two-byte character drops the whole character");
-		const std::string fits = std::string(62, 'a') + "\xC3\xA9" + "tail"; // the e-acute ends at byte 63
-		Check(check(fits.c_str()).name == std::string(62, 'a') + "\xC3\xA9" + "t", "a character that ends at the limit stays");
+		const std::string fits = std::string(62, 'a') + "\xC3\xA9" + "tail"; // the e-acute ends at byte 64
+		Check(check(fits.c_str()).name == std::string(62, 'a') + "\xC3\xA9", "a character that ends at the limit stays");
 		const std::string fourByte = std::string(62, 'a') + "\xF0\x9F\x98\x80"; // the emoji spans bytes 62 to 65
 		Check(check(fourByte.c_str()).name == std::string(62, 'a'), "a four-byte character that does not fit is dropped whole");
 		Check(check((std::string(63, 'a') + " b").c_str()).name == std::string(63, 'a'), "a space left at the end by the cut is trimmed");
@@ -754,7 +754,7 @@ int main(int argc, char** argv)
 		rename("P101");
 		Check(Fake::Said("\"P101\" is already used.") && store.Exists("Speed", "P105"), "and a used one");
 		rename("p101");
-		Check(Fake::Said("\"p101\" is already used.") && store.Exists("Speed", "P105"), "and a used one in another case");
+		Check(Fake::Said("\"P101\" is already used.") && store.Exists("Speed", "P105"), "and a used one in another case, naming the stored spelling");
 		rename("   ");
 		Check(Fake::Said("A preset needs a name.") && store.Exists("Speed", "P105"), "and an empty one");
 		rename("a##b");
