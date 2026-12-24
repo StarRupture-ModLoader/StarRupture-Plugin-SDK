@@ -14,6 +14,7 @@
 #include <plugin_presets.h>
 
 #include <cstdio>
+#include <clocale>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -947,6 +948,93 @@ int main(int argc, char** argv)
 			Check(strcmp(row.selected, "B") == 0, "a change in the live values triggers the next scan");
 		}
 		setLive(savedLive0, savedLive1);
+	}
+
+	// Names stored before the naming rules (## , a tab, spaces at an end) can still be saved over and renamed to themselves.
+	{
+		const std::vector<std::string> stored = { "a##b", " lead", "trail ", "t\tb", "Normal" };
+		for (size_t i = 0; i + 1 < stored.size(); ++i)
+		{
+			const NameCheck c = CheckName(stored[i].c_str(), stored, true, IsBuiltin);
+			Check(c.problem == NameProblem::None && c.replaces && c.name == stored[i], "a stored name with ##, a tab or a space at an end replaces itself, untrimmed");
+			Check(CheckName(stored[i].c_str(), stored, false, IsBuiltin).problem == NameProblem::Used, "and is Used on Rename (the row treats an unchanged name as a no-op)");
+		}
+		Check(CheckName("a##c", stored, true, IsBuiltin).problem == NameProblem::Marker, "a new name with ## is still refused");
+		Check(CheckName("x\ty", stored, true, IsBuiltin).problem == NameProblem::Control, "a new name with a tab is still refused");
+		const NameCheck fresh = CheckName("  new ", stored, true, IsBuiltin);
+		Check(fresh.problem == NameProblem::None && !fresh.replaces && fresh.name == "new", "a new name with spaces at the ends is still trimmed");
+		const NameCheck twin = CheckName("lead", stored, true, IsBuiltin);
+		Check(twin.problem == NameProblem::None && !twin.replaces && twin.name == "lead", "the trimmed form of a stored name is a different, new name");
+		Check(CheckName("Normal", stored, true, IsBuiltin).problem == NameProblem::BuiltIn, "a built-in name is refused even if a file holds it");
+
+		// Through the row: Save over, then Rename to the same name.
+		for (size_t i = 0; i + 1 < stored.size(); ++i)
+		{
+			Sandbox sb("");
+			Store store;
+			store.LoadFile(sb.Path().c_str());
+			Field f[1] = { { "speedPerSec", 1.0f } };
+			store.Save("Speed", stored[i].c_str(), f, 1);
+			store.Save("Speed", "Other", f, 1);
+			g_live[0] = 222.0f;
+			g_live[1] = 9.0f;
+			RowState st;
+			Fake::Reset();
+			Fake::comboPick = stored[i];
+			Frame(store, st);
+			SaveThroughPopup(store, st, nullptr, ("Save over " + stored[i] + "###savebutton").c_str());
+			Check(store.Names("Speed").size() == 2 && store.Exists("Speed", stored[i].c_str()) && ReadBytes(sb.file).find("speedPerSec=222") != std::string::npos,
+				"Save over a stored odd name writes over it and adds no second preset");
+
+			const std::string before = ReadBytes(sb.file);
+			Fake::Reset();
+			Fake::clicks.insert("Rename");
+			Frame(store, st);
+			Fake::clicks.insert("OK##rename");
+			Frame(store, st);
+			Check(!st.renaming && st.errorMsg[0] == '\0' && ReadBytes(sb.file) == before && strcmp(st.selected, stored[i].c_str()) == 0,
+				"Rename to the unchanged odd name closes with no error and writes nothing");
+		}
+		g_live[0] = 111.0f;
+		g_live[1] = 2.5f;
+	}
+
+	// The case fold is ASCII only, whatever the process locale says.
+	{
+		const char* oldLocale = setlocale(LC_CTYPE, nullptr);
+		const std::string saved = oldLocale ? oldLocale : "C";
+		setlocale(LC_CTYPE, "English_United States.1252");
+		const std::vector<std::string> stored = { "caf\xC9" };
+		const NameCheck c = CheckName("caf\xE9", stored, true, IsBuiltin);
+		Check(c.problem == NameProblem::None && !c.replaces && c.name == "caf\xE9", "bytes 0x80 and up do not fold, even in a single-byte locale");
+		const NameCheck u = CheckName("CAF\xC9", std::vector<std::string>{ "caf\xC9" }, true, IsBuiltin);
+		Check(u.replaces && u.name == "caf\xC9", "while A-Z still fold");
+		setlocale(LC_CTYPE, saved.c_str());
+	}
+
+	// Names with [ ] : = survive a save and a reload of the real file.
+	{
+		const std::vector<std::string> names = { "a]b", "]", ":", "=", "a [b]: c=d", "x:y]z=1", "[open" };
+		Sandbox sb("");
+		{
+			Store store;
+			store.LoadFile(sb.Path().c_str());
+			for (size_t i = 0; i < names.size(); ++i)
+			{
+				Field f[1] = { { "speedPerSec", static_cast<float>(i + 1) } };
+				store.Save("Speed", names[i].c_str(), f, 1);
+			}
+		}
+		Logs logs;
+		Store again(logs.Sink());
+		Check(again.LoadFile(sb.Path().c_str()) && !again.IsReadOnly() && logs.lines.empty(), "a file holding [ ] : = names reloads cleanly");
+		bool all = again.Names("Speed").size() == names.size();
+		for (size_t i = 0; i < names.size(); ++i)
+		{
+			Field g[1] = { { "speedPerSec", 0.0f } };
+			all = all && again.Get("Speed", names[i].c_str(), g, 1) && g[0].value == static_cast<float>(i + 1);
+		}
+		Check(all, "and each name comes back with its own values");
 	}
 
 	// Optional: round trip on a real file.

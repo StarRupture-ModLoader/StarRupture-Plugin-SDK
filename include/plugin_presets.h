@@ -32,7 +32,6 @@
 #include "plugin_interface.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -669,6 +668,10 @@ namespace PluginPresets
 		bool replaces = false; // name is already stored, so Save writes over it
 	};
 
+	// Folds A-Z only. Not std::tolower: that follows the process locale and
+	// could fold bytes 0x80 and up, which are parts of UTF-8 characters.
+	inline char AsciiLower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
+
 	// Checks a name typed for a preset. stored is every name in the group
 	// (Store::Names); for Rename leave out the preset being renamed. adding is
 	// true for Save, false for Rename: only a new entry can fill the list, and
@@ -684,6 +687,24 @@ namespace PluginPresets
 	{
 		NameCheck result;
 		std::string name = typed ? typed : "";
+
+		// A name that is already stored, byte for byte, always matches itself, even
+		// when it holds "##", a control character or spaces at an end. Without
+		// this a preset saved before these rules could not be saved over again.
+		// A built-in name still falls through to the refusal below.
+		if (!name.empty() && !isBuiltin(name.c_str()))
+		{
+			for (const std::string& other : stored)
+			{
+				if (other == name)
+				{
+					result.name = name;
+					result.replaces = adding;
+					result.problem = adding ? NameProblem::None : NameProblem::Used;
+					return result;
+				}
+			}
+		}
 
 		const size_t maxBytes = static_cast<size_t>(kMaxNameLen - 1);
 		if (name.size() > maxBytes)
@@ -719,7 +740,7 @@ namespace PluginPresets
 		auto sameIgnoringCase = [&](const std::string& other)
 		{
 			return other.size() == name.size() && std::equal(name.begin(), name.end(), other.begin(),
-				[](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
+				[](char a, char b) { return AsciiLower(a) == AsciiLower(b); });
 		};
 		const std::string* match = nullptr;
 		for (const std::string& other : stored)
@@ -1076,7 +1097,14 @@ namespace PluginPresets
 				std::vector<std::string> others = store.Names(group);
 				others.erase(std::remove(others.begin(), others.end(), std::string(state.selected)), others.end());
 				const NameCheck check = CheckName(state.renameBuf, others, false, isBuiltin);
-				if (check.problem != NameProblem::None)
+				if (strcmp(state.renameBuf, state.selected) == 0)
+				{
+					// Unchanged: nothing to write, and the name may be one the rules
+					// now refuse for a new preset.
+					state.renaming = false;
+					state.errorMsg[0] = '\0';
+				}
+				else if (check.problem != NameProblem::None)
 				{
 					DescribeNameProblem(check, state.errorMsg, sizeof(state.errorMsg));
 				}
