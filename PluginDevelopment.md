@@ -1925,7 +1925,7 @@ if (auto declare = PluginOptDeclareKeyUse(hooks->Input))               // null b
 }
 ```
 
-- `combo` is written like a `RegisterKeybindByName` name, and also takes `Wheel` and `Click` as a key: `"Alt+Wheel"`, `"Ctrl+Shift+Wheel"`, `"R"`, `"Ctrl+Click"`. `description` is a short sentence on what it does, in the words a player would use.
+- `combo` is written like a `RegisterKeybindByName` name, and also takes `Wheel` and `Click` as a key: `"Alt+Wheel"`, `"Ctrl+Shift+Wheel"`, `"R"`, `"Ctrl+Click"`. `description` is a short sentence on what it does, in the words a player would use. Key names are the ones the registry spells (`Escape`, `SpaceBar`, `One`); a name it does not know, or modifiers with no key, are ignored.
 - The loader only lists the entry. It never calls anything for it, and the Keys tab shows no Rebind button for it.
 - Declaring the same combination again replaces its description. `ClearDeclaredKeyUse()` removes everything your plugin declared, so call it before declaring again when a setting changes the combination.
 - Declarations go when the plugin unloads. A null, empty or very long text is ignored, and so is anything past 64 entries per plugin.

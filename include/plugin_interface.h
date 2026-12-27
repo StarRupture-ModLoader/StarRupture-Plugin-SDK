@@ -2172,6 +2172,8 @@ struct IPluginInputEvents
 	// the loader never dispatches it.
 	// combo: the same text as RegisterKeybindByName, plus the tokens Wheel and
 	// Click: "Alt+Wheel", "Ctrl+Shift+Wheel", "Wheel", "R", "Ctrl+Click".
+	// Key names are the registry's ("Escape", "SpaceBar", "One"); a name it does
+	// not know, or modifiers with no key, is ignored.
 	// description: short plain words, what it does. Declaring the same combo
 	// again replaces its description. The owner is the plugin DLL that makes the
 	// call. Declarations vanish when the plugin unloads. Null, empty and very long
