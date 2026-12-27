@@ -1915,6 +1915,23 @@ static void OnTick(float dt)
 - Apart from that, other plugins' keybinds do not change the answer, and mouse buttons are the logical ones when the player has swapped them, as the callbacks see them.
 - Any thread may call it, and it allocates nothing. It reads the keyboard as Windows reports it, so a value can change between two calls in one tick.
 
+**Telling the loader which keys you read yourself (v85)** The Keys tab in the loader window lists the keys plugins register, but it cannot see a key you poll with `IsKeyHeld` or a mouse wheel combination you read in a wheel handler. Declare those so they show up there and are checked for clashes with other mods:
+
+```cpp
+if (auto declare = PluginOptDeclareKeyUse(hooks->Input))               // null before interface 85
+{
+    if (auto clear = PluginOptClearDeclaredKeyUse(hooks->Input)) clear();
+    declare("Alt+Wheel", "Zooms the minimap.");   // call again after a setting changes the combo
+}
+```
+
+- `combo` is written like a `RegisterKeybindByName` name, and also takes `Wheel` and `Click` as a key: `"Alt+Wheel"`, `"Ctrl+Shift+Wheel"`, `"R"`, `"Ctrl+Click"`. `description` is a short sentence on what it does, in the words a player would use.
+- The loader only lists the entry. It never calls anything for it, and the Keys tab shows no Rebind button for it.
+- Declaring the same combination again replaces its description. `ClearDeclaredKeyUse()` removes everything your plugin declared, so call it before declaring again when a setting changes the combination.
+- Declarations go when the plugin unloads. A null, empty or very long text is ignored, and so is anything past 64 entries per plugin.
+- Call it from `PluginInit` or later, not as the very last statement of `PluginInit`: the compiler can turn a last call into a jump, and the loader then no longer knows which plugin made it and ignores it.
+- It needs `PLUGIN_OPTIONAL_INTERFACE 85` and `PLUGIN_EXPORT_HOST_INFO();`. A plugin that sets `PLUGIN_NEEDS_INTERFACE 85` calls `hooks->Input->DeclareKeyUse` and `ClearDeclaredKeyUse` directly.
+
 ---
 
 #### hooks->UI
@@ -3620,8 +3637,9 @@ The loader refuses a plugin only when its declared `interfaceVersion` is above t
 | v82     | no          | **Denied by the host.** `IPluginNetworkChannel::IsDeniedByHost`, appended after `GetHostRulesState`: whether the joined server has turned this plugin off as a whole. Reach it with `PluginOptHostDenied`. |
 | v83     | no          | **Sends that name their target plugin, and a hook flag (ModLoader 1.28.0 or newer).** `SendPacketToServerPlugin` and `SendPacketToClientPlugin`, appended to `IPluginNetworkChannel`; reach them with `PluginOptSendToServerPlugin` and `PluginOptSendToClientPlugin`. Also the `PluginInfo::mapFlags` bit `PLUGIN_HANDLES_HOST_DENY`: while a server has a plugin turned off as a whole, the loader skips its hooks unless it sets the bit. See [When a server turns your plugin off](#when-a-server-turns-your-plugin-off). |
 | v84     | no          | **Engine-built parameter blocks (ModLoader 1.29.0 or newer).** `IPluginHooks::ParamBlocks`, reached with `PluginOptParamBlocks`. See [Calling a UFunction with an engine-built block](#calling-a-ufunction-with-an-engine-built-block). |
+| v85     | no          | **Declared keys.** `IPluginInputEvents::DeclareKeyUse` and `ClearDeclaredKeyUse`, appended after `IsKeyHeld`: a plugin tells the loader about a key or mouse combination it reads itself, so the Keys tab lists it and flags clashes. Reach them with `PluginOptDeclareKeyUse` and `PluginOptClearDeclaredKeyUse`. See [hooks->Input](#hooks-input). |
 
-The current `PLUGIN_INTERFACE_VERSION_MIN` is **70** and `PLUGIN_INTERFACE_VERSION_MAX` is **84** (see `plugin_interface.h` for the authoritative value and full per-version changelog comments).
+The current `PLUGIN_INTERFACE_VERSION_MIN` is **70** and `PLUGIN_INTERFACE_VERSION_MAX` is **85** (see `plugin_interface.h` for the authoritative value and full per-version changelog comments).
 
 A plugin declares **`PLUGIN_DECLARED_INTERFACE`**, which is the level set by `PLUGIN_NEEDS_INTERFACE` in its project (75 when unset). The header hides every member above that level, so the compiler tells you when a member needs a newer ModLoader: ModLoader 1.24.0 or newer for 77 (image library), 1.25.0 for 78, 1.27.0 for 79; older loaders reject a plugin declaring more than their own maximum. A plugin that uses nothing above 75 loads on ModLoader 1.23.0 and later.
 
