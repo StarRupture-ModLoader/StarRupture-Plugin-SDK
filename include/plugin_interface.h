@@ -24,7 +24,7 @@
 //   before OnPluginLoadHooks and PluginInit. Ask for a newer member through its PluginOpt accessor
 //   (PluginOptRegistry, PluginOptImages, PluginOptHostRules, PluginOptDL_AddTexturedTriangles,
 //   PluginOptServerAddress, PluginOptHostRulesState, PluginOptHostDenied, PluginOptSendToServerPlugin,
-//   PluginOptSendToClientPlugin): it returns nullptr
+//   PluginOptSendToClientPlugin, PluginOptDeclareKeyUse, PluginOptClearDeclaredKeyUse): it returns nullptr
 //   unless the loader reported a level that has the member. Loaders
 //   below 80 never report, so on them every accessor above the plugin's need returns nullptr, even for a member
 //   that loader has. The plugin never reads past a loader's table.
@@ -1030,9 +1030,17 @@
 //      PluginOptParamBlocks.
 // --- v84 ---
 //
+// v85 (2026-12-27): Adds IPluginInputEvents::DeclareKeyUse and ClearDeclaredKeyUse,
+//      appended after IsKeyHeld at offsets 72 and 80: a plugin tells the loader
+//      about a key or mouse combination it reads itself, so the Keys page can list
+//      it and flag clashes. Display only: the loader never dispatches it. Optional
+//      use needs no higher declared need: ask through PluginOptDeclareKeyUse and
+//      PluginOptClearDeclaredKeyUse.
+// --- v85 ---
+//
 #define PLUGIN_INTERFACE_VERSION_MIN 70
-#define PLUGIN_INTERFACE_VERSION_MAX 84
-#define PLUGIN_INTERFACE_VERSION 84
+#define PLUGIN_INTERFACE_VERSION_MAX 85
+#define PLUGIN_INTERFACE_VERSION 85
 
 // The lowest level every loader since v1.23.0 accepts (their MAX is 75 or higher). A plugin that
 // does not set PLUGIN_NEEDS_INTERFACE gets this one.
@@ -2157,10 +2165,38 @@ struct IPluginInputEvents
 	// check: before the overlay's first frame, or all session with the
 	// overlay off. Any thread; allocates nothing.
 	bool (*IsKeyHeld)(const char* keyName);
+
+	// v85 -- appended at the end, do not relocate. Tell the loader about a key or
+	// mouse combination this plugin reads itself (polling, a wheel handler, a
+	// window hook), so the Keys page can list it and flag clashes. Display only:
+	// the loader never dispatches it.
+	// combo: the same text as RegisterKeybindByName, plus the tokens Wheel and
+	// Click: "Alt+Wheel", "Ctrl+Shift+Wheel", "Wheel", "R", "Ctrl+Click".
+	// description: short plain words, what it does. Declaring the same combo
+	// again replaces its description. The owner is the plugin DLL that makes the
+	// call. Declarations vanish when the plugin unloads. Null, empty and very long
+	// text is ignored. Do not make the call the very last thing PluginInit does:
+	// the compiler may turn it into a jump, and the loader then sees the call as
+	// its own and ignores it.
+	// Raise PLUGIN_NEEDS_INTERFACE to 85 to use these, or ask through
+	// PluginOptDeclareKeyUse and PluginOptClearDeclaredKeyUse on an older loader.
+#if PLUGIN_NEEDS_INTERFACE >= 85
+	void (*DeclareKeyUse)(const char* combo, const char* description);   // since v85
+	// Remove every declaration this plugin made. Call it before re-declaring when
+	// a setting changes the combo.
+	void (*ClearDeclaredKeyUse)();                                       // since v85
+#endif
 };
 
 static_assert(offsetof(IPluginInputEvents, UnregisterMouseWheel) == 56, "v70 layout");
 static_assert(offsetof(IPluginInputEvents, IsKeyHeld)            == 64, "v72 starts where v71 ended");
+#if PLUGIN_NEEDS_INTERFACE >= 85
+static_assert(offsetof(IPluginInputEvents, DeclareKeyUse)        == 72, "v85 starts where v72 ended");
+static_assert(offsetof(IPluginInputEvents, ClearDeclaredKeyUse)  == 80, "v85 second slot");
+static_assert(sizeof(IPluginInputEvents)                         == 88, "v85 layout");
+#else
+static_assert(sizeof(IPluginInputEvents)                         == 72, "v72 layout");
+#endif
 
 // Opaque handle for a texture registered through IPluginImGuiTextures (v37).
 // Forward-declared here (fully defined again, identically, near
@@ -4700,6 +4736,8 @@ constexpr size_t PLUGIN_OPT_OFFSET_HOST_DENIED            = 144;    // IPluginNe
 constexpr size_t PLUGIN_OPT_OFFSET_SEND_TO_SERVER_PLUGIN  = 152;    // IPluginNetworkChannel::SendPacketToServerPlugin, v83
 constexpr size_t PLUGIN_OPT_OFFSET_SEND_TO_CLIENT_PLUGIN  = 160;    // IPluginNetworkChannel::SendPacketToClientPlugin, v83
 constexpr size_t PLUGIN_OPT_OFFSET_PARAM_BLOCKS           = 224;    // IPluginHooks::ParamBlocks, v84
+constexpr size_t PLUGIN_OPT_OFFSET_DECLARE_KEY_USE        = 72;     // IPluginInputEvents::DeclareKeyUse, v85
+constexpr size_t PLUGIN_OPT_OFFSET_CLEAR_DECLARED_KEY_USE = 80;     // IPluginInputEvents::ClearDeclaredKeyUse, v85
 
 #if PLUGIN_NEEDS_INTERFACE >= 77
 static_assert(offsetof(IPluginHooks, Images) == PLUGIN_OPT_OFFSET_IMAGES, "optional offset: Images");
@@ -4726,6 +4764,10 @@ static_assert(offsetof(IPluginNetworkChannel, SendPacketToClientPlugin) == PLUGI
 #endif
 #if PLUGIN_NEEDS_INTERFACE >= 84
 static_assert(offsetof(IPluginHooks, ParamBlocks) == PLUGIN_OPT_OFFSET_PARAM_BLOCKS, "optional offset: ParamBlocks");
+#endif
+#if PLUGIN_NEEDS_INTERFACE >= 85
+static_assert(offsetof(IPluginInputEvents, DeclareKeyUse) == PLUGIN_OPT_OFFSET_DECLARE_KEY_USE, "optional offset: DeclareKeyUse");
+static_assert(offsetof(IPluginInputEvents, ClearDeclaredKeyUse) == PLUGIN_OPT_OFFSET_CLEAR_DECLARED_KEY_USE, "optional offset: ClearDeclaredKeyUse");
 #endif
 
 // The slot of a table at a byte offset, read only after PluginHostHas said the table has it.
@@ -4822,6 +4864,22 @@ inline PluginSendToClientPluginFunc PluginOptSendToClientPlugin(const IPluginNet
 inline IPluginParamBlocks* PluginOptParamBlocks(const IPluginHooks* hooks)
 {
 	return (hooks && PluginHostHas(84)) ? PluginOptSlot<IPluginParamBlocks*>(hooks, PLUGIN_OPT_OFFSET_PARAM_BLOCKS) : nullptr;
+}
+#endif
+
+#if PLUGIN_OPTIONAL_INTERFACE >= 85
+typedef void (*PluginDeclareKeyUseFunc)(const char* combo, const char* description);
+typedef void (*PluginClearDeclaredKeyUseFunc)();
+
+// IPluginInputEvents::DeclareKeyUse and ClearDeclaredKeyUse. Null on an older loader.
+inline PluginDeclareKeyUseFunc PluginOptDeclareKeyUse(const IPluginInputEvents* input)
+{
+	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginDeclareKeyUseFunc>(input, PLUGIN_OPT_OFFSET_DECLARE_KEY_USE) : nullptr;
+}
+
+inline PluginClearDeclaredKeyUseFunc PluginOptClearDeclaredKeyUse(const IPluginInputEvents* input)
+{
+	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginClearDeclaredKeyUseFunc>(input, PLUGIN_OPT_OFFSET_CLEAR_DECLARED_KEY_USE) : nullptr;
 }
 #endif
 
