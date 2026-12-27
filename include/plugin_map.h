@@ -136,6 +136,7 @@ struct PluginFieldSpec
     int32_t     offset   = -1;  // -1 = not resolved
     uint8_t     boolMask = 0;
     uint32_t    resolvedSize = 0; // the size the loader reports for the member on the running build; 0 = not resolved
+    uint32_t    builtSize = 0;    // sizeof of an SR_PARAM parameter as compiled, for PluginMap::ParamsMatch; 0 on other rows
 };
 
 template <typename T>
@@ -231,7 +232,8 @@ struct PluginBitField : PluginFieldSpec
 // resolved as before.
 #define SR_PARAM(Class, Function, Param) \
     PluginFieldSpec{ #Class "_" #Function "::" #Param, #Class "_" #Function, #Param, PLUGIN_FIELD_ANY_SIZE | PLUGIN_FIELD_LATE, 0, \
-                     static_cast<int32_t>(offsetof(SDK::Params::Class##_##Function, Param)) }
+                     static_cast<int32_t>(offsetof(SDK::Params::Class##_##Function, Param)), -1, 0, 0, \
+                     static_cast<uint32_t>(sizeof(SDK::Params::Class##_##Function::Param)) }
 // The size of a UFunction's parameter block (its ParmsSize) on the running game,
 // in `resolvedSize`. The compiled size is recorded but not compared. A Blueprint
 // class is pending until loaded, as for SR_PARAM.
@@ -545,6 +547,46 @@ namespace PluginMap
             list.push_back(FunctionParam{ param->member, static_cast<uint32_t>(param->offset), param->resolvedSize });
         }
         return ParamsBlock(blockSize.resolvedSize, std::move(list));
+    }
+
+    // Whether the running game lays a UFunction's parameters out as the
+    // compiled Params::<Class>_<Function> struct does, so that struct can be
+    // filled and passed to ProcessEvent as it is. `blockSize` is the
+    // SR_PARAMS_SIZE row; `params` are the SR_PARAM rows of every parameter,
+    // out parameters and ReturnValue included (leaving out the last one gives
+    // false); `structs` are SR_SIZE_CHECK rows, one for each struct that is a
+    // parameter or an element of an array parameter. False also while a row is
+    // unresolved or pending. Limits: types are not compared, and a parameter a
+    // build adds inside an existing padding hole is not seen.
+    //
+    //   const bool ok = PluginMap::ParamsMatch(g_setBrushSize, { &g_setBrushIn }, { &g_slateBrush });
+    inline bool ParamsMatch(const PluginFieldSpec& blockSize,
+        std::initializer_list<const PluginFieldSpec*> params,
+        std::initializer_list<const PluginFieldSpec*> structs = {})
+    {
+        // The live size has no tail padding, so it may be below sizeof.
+        if (blockSize.member || blockSize.resolvedSize == 0 || blockSize.resolvedSize > blockSize.size)
+            return false;
+        uint64_t end = 0;
+        for (const PluginFieldSpec* param : params)
+        {
+            if (!param || !param->member || std::strcmp(param->className, blockSize.className) != 0)
+                return false;
+            if (param->offset < 0 || param->offset != param->builtOffset
+                || param->resolvedSize == 0 || param->resolvedSize != param->builtSize)
+                return false;
+            const uint64_t paramEnd = static_cast<uint64_t>(param->offset) + param->resolvedSize;
+            if (paramEnd > end)
+                end = paramEnd;
+        }
+        if (end != blockSize.resolvedSize)
+            return false;
+        for (const PluginFieldSpec* row : structs)
+        {
+            if (!row || row->member || row->resolvedSize == 0 || row->resolvedSize != row->size)
+                return false;
+        }
+        return true;
     }
 }
 
