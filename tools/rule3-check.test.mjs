@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { check, main, applyAllow, stripNonCode, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
+import { check, main, listSources, applyAllow, stripNonCode, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
 
 const member = (type, name, off) => `\t${type.padEnd(45)} ${name};`.padEnd(70) + ` // 0x${off.toString(16).padStart(4, '0')}(0x0008)(ZeroConstructor)`;
 
@@ -18,6 +18,7 @@ const CHIMERA = [
   member('UCrHealth*', 'Owner', 0x60),
   member('bool', 'bGameOnlyBitfield', 0x64),
   member('void*', 'Images', 0x68),
+  member('int32', 'SocketList', 0x78),
   member('void*', 'PayloadData', 0x70),
   member('int32', 'Revision', 0x50),
   member('bool', 'bGameOnlyFlag', 0x44),
@@ -42,6 +43,12 @@ const ENGINE = [
   member('bool', 'bGameOnlyFlag', 0x104), // same name on an engine class: not a suspect
   member('bool', 'bIsCrouched', 0x10c),
   member('UObject*', 'Owner', 0x108),
+  '};',
+  '',
+  'class UEngineMultiBase final : public UObject, public IEngineInterfaceA, public IEngineInterfaceB',
+  '{',
+  'public:',
+  member('int32', 'SocketList', 0x20),
   '};',
   '',
 ].join('\n');
@@ -97,6 +104,7 @@ test('qualified calls do not become method owners and ownership indexing scales 
       `void g() { ${commaExpr}; }`,
     ].join('\n') }, { operationStats });
     assert.deepEqual(result.findings, []);
+    assert.equal(operationStats.scanFiles, 2);
     assert.equal(operationStats.qualifiedMethodHeaders ?? 0, 0);
     assert.equal(operationStats.ownerAssignments ?? 0, 0);
     assert.equal(operationStats.declarationTailChecks, calls * 2 + 1);
@@ -107,6 +115,15 @@ test('qualified calls do not become method owners and ownership indexing scales 
   for (let i = 1; i < measurements.length; i++)
     assert.ok(measurements[i] <= measurements[i - 1] * 2.1,
       `owner index work grew superlinearly: ${measurements.join(', ')}`);
+});
+
+test('each file is scanned twice, or three times when it references a type declared later', () => {
+  const plain = {};
+  run({ 'a.cpp': 'void f() {}\n', 'b.cpp': 'void g() {}\n' }, { operationStats: plain });
+  assert.equal(plain.scanFiles, 4);
+  const forward = {};
+  run({ 'a.cpp': 'void f(Later* l) {}\nstruct Later {};\n', 'b.cpp': 'void g() {}\n' }, { operationStats: forward });
+  assert.equal(forward.scanFiles, 5);
 });
 
 test('qualified method declaration still supplies owner context to parameters', () => {
@@ -149,6 +166,34 @@ test('out-of-class constructor initializer keeps owner context for game members'
   assert.equal(r.findings[0].what, 'UCrHealth::Owner');
   assert.equal(operationStats.qualifiedMethodHeaders, 1);
   assert.ok(operationStats.ownerAssignments > 0);
+});
+
+test('braced-init constructor keeps owner context after other code', () => {
+  const r = run({ 'constructor.cpp': [
+    'void Unrelated() {}',
+    'struct Reader {',
+    '  SDK::UCrHealth* target;',
+    '  Reader(SDK::UCrHealth* h);',
+    '};',
+    'Reader::Reader(SDK::UCrHealth* h) : target{h} {',
+    '  auto* o = target->Owner;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
+});
+
+test('braced-init constructor defined inside a class body keeps owner context', () => {
+  const r = run({ 'constructor.cpp': [
+    'struct Reader {',
+    '  SDK::UCrHealth* target;',
+    '  Reader(SDK::UCrHealth* h) : target{h} {',
+    '    auto* o = target->Owner;',
+    '  }',
+    '};',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member']);
+  assert.equal(r.findings[0].what, 'UCrHealth::Owner');
 });
 
 test('flags a direct member read through a typed pointer', () => {
@@ -749,6 +794,18 @@ test('large hexadecimal casts to pointers and wide integers are reported while 3
   assert.deepEqual(r.findings.map((x) => x.line), [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
 });
 
+test('large hexadecimal inside a call argument of a cast is not a cast operand', () => {
+  const r = run({ 'a.cpp': [
+    'auto* a = reinterpret_cast<void*>(Compute(0x12345678));',
+    'auto b = static_cast<uint64_t>(Hash(0xDEADBEEF));',
+    'auto* c = reinterpret_cast<void*>(0x12345678);',
+    'auto d = static_cast<uint64_t>(0xDEADBEEF);',
+    'auto e = (std::intptr_t)0x12345678;',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['offset', 'offset', 'offset']);
+  assert.deepEqual(r.findings.map((x) => x.line), [3, 4, 5]);
+});
+
 test('decltype compiled layouts remain reported in nested, by-value and container contexts', () => {
   const r = run({ 'a.cpp': [
     'void f(SDK::UCrHealth* h) {',
@@ -831,6 +888,14 @@ test('ordinary member access cannot overwrite a method trailing return type', ()
   ].join('\n') });
   assert.deepEqual(kinds(r), ['member', 'member']);
   assert.deepEqual(r.findings.map((f) => f.what), ['UCrHealth::CurrentHealth', 'UCrHealth::Owner']);
+});
+
+test('a method call result used directly with -> keeps its trailing return type', () => {
+  const r = run({ 'a.cpp': [
+    'struct Reader { auto Find() -> SDK::UCrHealth*; void Read() { auto* o = Find()->Owner; auto* again = Find(); auto* p = again->CurrentHealth; } };',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['member', 'member']);
+  assert.deepEqual(r.findings.map((f) => f.what), ['UCrHealth::Owner', 'UCrHealth::CurrentHealth']);
 });
 
 test('TArray analysis keeps accepted live-step behavior with repeated identifiers', () => {
@@ -1110,4 +1175,254 @@ test('mentioning SR_SIZE does not excuse a sizeof or a stride in a file that nev
     'c.cpp': 'void k(SDK::TArray<SDK::FCrItem>& arr) { auto p = PluginMap::ElementAt(arr, 0, Other_Size); }\n',
   });
   assert.deepEqual(kinds(r).sort(), ['sizeof', 'sizeof', 'stride', 'stride']);
+});
+
+test('a self-referential namespace alias does not recurse forever', () => {
+  const r = run({ 'a.cpp': [
+    'void f() {',
+    '  using Params = SDK::Params::Some_Function;',
+    '  Params p{};',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings, []);
+});
+
+test('a class that lists interface bases after its first base is indexed', () => {
+  const r = run({ 'a.cpp': 'int f(SDK::UEngineMultiBase* mesh) { return mesh->SocketList; }\n' });
+  assert.deepEqual(r.findings, []);
+});
+
+test('template arguments of a specialization are not declared plugin types', () => {
+  const r = run({ 'a.cpp': [
+    'template <typename T, typename U> struct Pair {};',
+    'template <typename T> struct Pair<T, char> { T first; };',
+    'const char* f(const void* p) { return reinterpret_cast<const char*>(p); }',
+    'char* g(void* p) { return reinterpret_cast<char*>(p); }',
+  ].join('\n') });
+  assert.deepEqual(r.findings, []);
+});
+
+test('a specialization is still registered under its own name for the overlay check', () => {
+  const r = run({ 'a.cpp': [
+    'template <typename T> struct Layout {};',
+    'template <> struct Layout<int> { int a; };',
+    'Layout<int>* f(void* p) { return reinterpret_cast<Layout*>(p); }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['overlay']);
+});
+
+test('a member read on a type declared in the scanned sources is not a suspect', () => {
+  const r = run({
+    'types.h': 'struct IPluginHooks { void* Images; };\nstruct PluginDrawStyle { bool bPersistent; };\n',
+    'a.cpp': [
+      'void f(IPluginHooks* hooks, PluginDrawStyle style) {',
+      '  auto* a = hooks->Images;',
+      '  bool b = style.bPersistent;',
+      '}',
+    ].join('\n'),
+  });
+  assert.deepEqual(r.findings, []);
+});
+
+test('a member read on an undeclared type name stays suspect', () => {
+  const r = run({ 'a.cpp': [
+    'void f(IPluginHooks* hooks) {',
+    '  auto* a = hooks->Images;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect']);
+});
+
+test('the same member name reports on a game receiver, a void pointer and an unfollowed auto', () => {
+  const r = run({
+    'types.h': 'struct IPluginHooks { void* Images; };\n',
+    'a.cpp': [
+      'void f(IPluginHooks* hooks, SDK::UCrHealth* game, void* raw) {',
+      '  auto* a = hooks->Images;',
+      '  float b = game->CurrentHealth;',
+      '  float c = raw->CurrentHealth;',
+      '  auto* d = Unknown();',
+      '  float e = d->CurrentHealth;',
+      '}',
+    ].join('\n'),
+  });
+  assert.deepEqual(kinds(r), ['member', 'suspect', 'suspect']);
+  assert.deepEqual(r.findings.map((f) => f.line), [3, 4, 6]);
+});
+
+test('a member read on a template parameter stays a suspect when no local type has that member', () => {
+  const r = run({ 'a.h': [
+    'template <typename T> float Read(T* p) { return p->CurrentHealth; }',
+    'template <class T, typename... Rest> struct Holder {',
+    '  T* ptr;',
+    '  float Get() { return ptr->CurrentHealth; }',
+    '  template <typename U> float Other(U& u) { return u.CurrentHealth; }',
+    '};',
+    'float Outside(Unknown* p) { return p->CurrentHealth; }',
+  ].join('\n') });
+  assert.deepEqual(kinds(r), ['suspect', 'suspect', 'suspect', 'suspect']);
+  assert.deepEqual(r.findings.map((f) => f.line), [1, 4, 5, 7]);
+});
+
+test('a template parameter read is silent only when a plugin type declares that member', () => {
+  const r = run({ 'a.h': [
+    'struct Local { float CurrentHealth; };',
+    'template <typename T> float Read(T* p) { return p->CurrentHealth; }',
+    'float Outside(Unknown* p) { return p->CurrentHealth; }',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((f) => [f.kind, f.line]), [['suspect', 3]]);
+});
+
+test('a template parameter read is silent when a decls type declares that member', () => {
+  const src = { 'a.h': 'template <typename T> float Read(T* p) { return p->CurrentHealth; }\n' };
+  assert.deepEqual(runDecls(src, { 'h.h': 'struct Health { float CurrentHealth; };\n' }).json.findings, []);
+  assert.deepEqual(runDecls(src, { 'h.h': 'struct Health { float Other; };\n' }).json.findings.map((f) => f.kind), ['suspect']);
+});
+
+test('a source root given directly is scanned even when its own name is a skipped directory name', () => {
+  const root = mkdtempSync(join(tmpdir(), 'r3src-'));
+  try {
+    const inc = join(root, 'plugin-sdk', 'include');
+    mkdirSync(join(inc, 'plugin-sdk'), { recursive: true });
+    writeFileSync(join(inc, 'a.h'), 'struct A {};\n');
+    writeFileSync(join(inc, 'plugin-sdk', 'b.h'), 'struct B {};\n');
+    const files = listSources([join(root, 'plugin-sdk')]).map((p) => p.slice(root.length).replace(/\\/g, '/'));
+    assert.deepEqual(files, ['/plugin-sdk/include/a.h']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---- --decls: declaration-only roots --------------------------------------
+
+function runDecls(files, declFiles, { parent = 'decls', mode = 'auto' } = {}) {
+  const f = fixture(files);
+  const dir = join(f.root, parent, 'include');
+  mkdirSync(dir, { recursive: true });
+  for (const [name, body] of Object.entries(declFiles)) writeFileSync(join(dir, name), body);
+  const out = join(f.root, 'out.json');
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = () => true;
+  try {
+    const code = main(['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--decls', dir, '--allow', f.allowFile, '--mode', mode, '--json', out]);
+    return { code, json: JSON.parse(readFileSync(out, 'utf8')) };
+  } finally {
+    process.stdout.write = write;
+    f.done();
+  }
+}
+
+const CLEAN_SRC = { 'a.cpp': 'void f() {}\n' };
+
+test('a decls dir with an overlay and a game sizeof gives no finding and exit 0', () => {
+  const r = runDecls({ ...CLEAN_SRC, 'm.cpp': '#define PLUGIN_MAP_MIGRATED 1\n' }, {
+    'raw.h': [
+      'struct RawArray { int a; };',
+      'RawArray* f(void* p) { return reinterpret_cast<RawArray*>(p); }',
+      'size_t n = sizeof(SDK::FCrItem);',
+    ].join('\n'),
+  }, { mode: 'enforce' });
+  assert.equal(r.code, EXIT_OK);
+  assert.deepEqual(r.json.findings, []);
+});
+
+test('a type declared only in a decls dir is a known receiver, a game receiver still reports', () => {
+  const src = { 'a.cpp': [
+    'void f(IPluginHooks* hooks, SDK::UCrHealth* game) {',
+    '  auto* a = hooks->Images;',
+    '  game->Images = nullptr;',
+    '}',
+  ].join('\n') };
+  const withDecl = runDecls(src, { 'hooks.h': 'struct IPluginHooks { void* Images; };\n' });
+  assert.deepEqual(withDecl.json.findings.map((x) => [x.kind, x.line]), [['member', 3]]);
+  const without = runDecls(src, { 'other.h': 'struct Unrelated {};\n' });
+  assert.deepEqual(without.json.findings.map((x) => [x.kind, x.line]), [['suspect', 2], ['member', 3]]);
+});
+
+test('a decls file naming the migrated macro does not make the plugin migrated', () => {
+  const r = runDecls({ 'a.cpp': 'void f(SDK::UCrHealth* h) { h->CurrentHealth = 0; }\n' },
+    { 'macros.h': 'enum Flags { PLUGIN_MAP_MIGRATED = 1 };\n' });
+  assert.equal(r.json.migrated, false);
+  assert.equal(r.json.enforced, false);
+  assert.equal(r.json.findings.length, 1);
+  assert.equal(r.code, EXIT_OK);
+});
+
+test('a decls root under a skipped directory name is still read', () => {
+  const r = runDecls({ 'a.cpp': 'void f(IPluginHooks* h) { auto* a = h->Images; }\n' },
+    { 'hooks.h': 'struct IPluginHooks { void* Images; };\n' }, { parent: 'plugin-sdk' });
+  assert.deepEqual(r.json.findings, []);
+});
+
+test('an empty decls dir is not an error', () => {
+  const f = fixture(CLEAN_SRC);
+  const empty = join(f.root, 'empty');
+  mkdirSync(empty);
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = () => true;
+  try {
+    assert.equal(main(['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--decls', empty, '--allow', f.allowFile]), EXIT_OK);
+  } finally {
+    process.stdout.write = write;
+    f.done();
+  }
+});
+
+test('a missing decls dir is a usage error like a missing source dir', () => {
+  const f = fixture(CLEAN_SRC);
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = () => true;
+  try {
+    assert.equal(main(['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--decls', join(f.root, 'nope'), '--allow', f.allowFile]), EXIT_USAGE);
+  } finally {
+    process.stderr.write = write;
+    f.done();
+  }
+});
+
+test('a decls type never replaces or ambiguates a plugin type of the same name', () => {
+  const src = { 'a.cpp': [
+    'struct Entry { SDK::UCrHealth* h; };',
+    'void f(Entry& e) { e.h->CurrentHealth = 0; }',
+  ].join('\n') };
+  const r = runDecls(src, { 'e.h': 'namespace X { struct Entry {}; }\nstruct Entry { int other; };\n' });
+  assert.deepEqual(r.json.findings.map((x) => [x.kind, x.line]), [['member', 2]]);
+});
+
+test('a decls type of the same name does not add members to a plugin type', () => {
+  const src = { 'a.cpp': [
+    'struct Entry { int mine; };',
+    'void f(Entry& e, SDK::UCrHealth* g) { auto* a = e.CurrentHealth; }',
+  ].join('\n') };
+  const withDecl = runDecls(src, { 'e.h': 'struct Entry { float CurrentHealth; };\n' });
+  const without = runDecls(src, { 'e.h': 'struct Other {};\n' });
+  assert.deepEqual(without.json.findings.map((x) => [x.kind, x.line]), [['suspect', 2]]);
+  assert.deepEqual(withDecl.json.findings.map((x) => [x.kind, x.line]), [['suspect', 2]]);
+});
+
+test('a cast to a decls-only struct in plugin code is not an overlay', () => {
+  const src = { 'a.cpp': 'Vertex* f(char* p) { return reinterpret_cast<Vertex*>(p); }\n' };
+  assert.deepEqual(runDecls(src, { 'v.h': 'struct Vertex { float x; };\n' }).json.findings, []);
+  const own = runDecls({ 'a.cpp': 'struct Vertex { float x; };\n' + src['a.cpp'] }, { 'v.h': 'struct Vertex { float x; };\n' });
+  assert.deepEqual(own.json.findings.map((x) => x.kind), ['overlay']);
+});
+
+test('a decls alias or size check never changes what a plugin declares', () => {
+  const src = { 'a.cpp': [
+    'using Handle = SDK::UCrHealth*;',
+    'size_t n = sizeof(SDK::FCrItem);',
+    'void f(Handle h) { h->CurrentHealth = 0; }',
+  ].join('\n') };
+  const r = runDecls(src, { 'h.h': 'using Handle = int;\n#define SR_SIZE_CHECK(Class)\nSR_SIZE_CHECK(FCrItem)\n' });
+  assert.deepEqual(r.json.findings.map((x) => [x.kind, x.line]), [['sizeof', 2], ['member', 3]]);
+});
+
+test('a hard address in extra parentheses after a named cast is reported', () => {
+  const r = run({ 'a.cpp': [
+    'auto* a = reinterpret_cast<void*>((0x7FF612345678));',
+    'auto* b = reinterpret_cast<void*>(((0x7FF612345678)));',
+    'auto c = static_cast<uint64_t>((0xDEADBEEF));',
+    'auto* d = reinterpret_cast<void*>((Compute(0x12345678)));',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => [x.kind, x.line]), [['offset', 1], ['offset', 2], ['offset', 3]]);
 });
