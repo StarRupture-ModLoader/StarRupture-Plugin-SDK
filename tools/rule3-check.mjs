@@ -217,7 +217,7 @@ const isNumber = (t) => t !== undefined && /^\d/.test(t);
 
 // ---- the Game-SDK index --------------------------------------------------
 
-const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*(?:public\s+)?(?:class\s+|struct\s+)?([\w:]+))?\s*$/;
+const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*(?:public\s+)?(?:class\s+|struct\s+)?([\w:]+)(?:\s*,\s*(?:public\s+)?(?:class\s+|struct\s+)?[\w:]+)*)?\s*$/;
 const MEMBER_LINE = /^\t(\S.*?)\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/;
 const MEMBER_NAME = /^\t\S.*?\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/gm;
 const METHOD_LINE = /^\t(?:static\s+|virtual\s+)*(\S.*?)\s+(\w+)\s*\(.*\)\s*(?:const\s*)?(?:;|override;|$)/;
@@ -388,6 +388,11 @@ class Context {
   isGameStruct(name) { const t = this.index.get(name); return !!t && t.kind === 'struct' && !this.isEnginePkg(t.pkg); }
   known(t) { return !!t && (this.index.has(t.n) || WRAPPER_NAMES.has(t.n) || this.localTypes.has(t.n) || (t.qualifiedName && this.localTypesQualified.has(t.qualifiedName))); }
 
+  localHasMember(name) {
+    for (const t of this.localTypesQualified.values()) if (t.members.has(name)) return true;
+    for (const t of this.localTypes.values()) if (t.members.has(name)) return true;
+    return false;
+  }
   localType(key) { return key?.includes('::') ? this.localTypesQualified.get(key) ?? null : this.localTypes.get(key) ?? null; }
 
   // The class that declares `member`, walking the bases.
@@ -436,6 +441,32 @@ function matchClose(T) {
     }
   }
   return m;
+}
+
+// The template parameter names of each `template <...>` and the tokens of the declaration they govern.
+function templateParameterRanges(T, close) {
+  const ranges = [];
+  for (let i = 0; i < T.length; i++) {
+    if (T[i] !== 'template' || T[i + 1] !== '<') continue;
+    const names = new Set();
+    let depth = 0;
+    let p = i + 1;
+    for (; p < T.length; p++) {
+      if (T[p] === '<') depth++;
+      else if (T[p] === '>' && --depth === 0) break;
+      else if ((T[p] === '(' || T[p] === '[' || T[p] === '{') && close[p] >= 0) p = close[p];
+      else if (depth === 1 && (T[p] === 'typename' || T[p] === 'class')) {
+        let n = p + 1;
+        if (T[n] === '...') n++;
+        if (isName(T[n]) && [',', '=', '>'].includes(T[n + 1])) names.add(T[n]);
+      }
+    }
+    let end = p + 1;
+    while (end < T.length && T[end] !== ';' && T[end] !== '{') end = (T[end] === '(' || T[end] === '[') && close[end] >= 0 ? close[end] + 1 : end + 1;
+    if (T[end] === '{' && close[end] >= 0) end = close[end];
+    if (names.size) ranges.push({ start: i, end, names });
+  }
+  return ranges;
 }
 
 function prepareFile(code, operationStats = null) {
@@ -568,7 +599,7 @@ function prepareFile(code, operationStats = null) {
     const end = close[open];
     if (end <= open + 1) continue;
     if (!castStarts.has(open + 1)) castStarts.set(open + 1, []);
-    castStarts.get(open + 1).push({ end: end - 1, type: targetType, text: targetText, kind: T[i] });
+    castStarts.get(open + 1).push({ argStart: open + 1, end: end - 1, type: targetType, text: targetText, kind: T[i] });
   }
   const castAt = new Array(count).fill(null);
   const activeCasts = [];
@@ -578,7 +609,7 @@ function prepareFile(code, operationStats = null) {
     castAt[i] = activeCasts[activeCasts.length - 1] ?? null;
   }
   return { text: T, line: L, close, stmtStart, stmtEnd, stmtInfo, uses, declNames, methodOwnerAt, qualifiedMethodAt,
-    decltypeInside, castAt };
+    decltypeInside, castAt, templateRanges: templateParameterRanges(T, close) };
 }
 
 function prepareLiveElementIndex(T, close, liveSized) {
@@ -604,7 +635,15 @@ function prepareLiveElementIndex(T, close, liveSized) {
 
 const sameType = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-function addGlobal(map, name, type) {
+// Names a declaration-only file added to a map. A plugin source entry replaces them and is never replaced by them.
+const declNamesOf = new WeakMap();
+
+function addGlobal(map, name, type, fromDecls = false) {
+  const owned = declNamesOf.get(map) ?? declNamesOf.set(map, new Set()).get(map);
+  if (fromDecls) {
+    if (map.has(name)) return;
+    owned.add(name);
+  } else if (owned.delete(name)) map.delete(name);
   if (!map.has(name)) map.set(name, type);
   else if (map.get(name) !== null && !sameType(map.get(name), type)) map.set(name, null);
 }
@@ -612,6 +651,7 @@ function addGlobal(map, name, type) {
 // Scans one file. `collect` is the first pass: it fills ctx.globals and ctx.funcs
 // and reports nothing.
 function scanFile(ctx, file, code, collect, registerTypes = collect) {
+  const declOnly = !!code.declOnly;
   const { text: T, line: L, close, stmtStart, stmtEnd, stmtInfo, uses, declNames, methodOwnerAt, qualifiedMethodAt, decltypeInside, castAt } = code.tokens;
   const findings = [];
   const seen = new Set();
@@ -631,6 +671,10 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
   const lambdaParameterTypes = new Map();
   let lastParen = null;
   let unresolved = 0;
+
+  const isTemplateParam = (name, idx) => {
+    return code.tokens.templateRanges.some((r) => idx > r.start && idx < r.end && r.names.has(name));
+  };
 
   const qualifiedLocalName = (name) => [
     ...(scopes.at(-1).classKey ?? scopes.at(-1).namespaceKey ?? '').split('::').filter(Boolean),
@@ -679,9 +723,9 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
           if (scopes[k].aliases.has(aliasName)) { alias = scopes[k].aliases.get(aliasName); break; }
         }
         alias ??= ctx.aliases.get(aliasName);
-        if (!alias) continue;
+        if (!alias || seen.has(aliasName)) continue;
         const { aliasOwner, ...aliasType } = alias;
-        const base = resolveType(aliasType, seen, aliasOwner ?? owner);
+        const base = resolveType(aliasType, new Set(seen).add(aliasName), aliasOwner ?? owner);
         const baseKey = base?.localKey ?? base?.qualifiedName ?? base?.n;
         const nestedKey = baseKey ? `${baseKey}::${parts.slice(split).join('::')}` : null;
         if (nestedKey && ctx.localTypesQualified.has(nestedKey)) return { ...t, localKey: nestedKey };
@@ -778,7 +822,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     if (collect && target) resolveType(target, new Set(), aliasOwner);
     if (scope.aliases.has(name) && !sameType(scope.aliases.get(name), target)) scope.aliases.set(name, null);
     else scope.aliases.set(name, target);
-    if (scope.kind === 'file' || scope.kind === 'namespace') addGlobal(ctx.aliases, name, target);
+    if (scope.kind === 'file' || scope.kind === 'namespace') addGlobal(ctx.aliases, name, target, declOnly);
   }
 
   function expandNamespaceAliases(name) {
@@ -902,7 +946,9 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
         else unresolved++;
         return null;
       }
-      if (!call && ctx.suspectNames.has(name)) report('suspect', idx, `.${name}`, { member: name });
+      // A template parameter stands for whatever the caller passes. It stays a suspect unless a
+      // plugin or declaration type also has a member of that name, which could be the argument.
+      if (!call && ctx.suspectNames.has(name) && !(isTemplateParam(recv.n, idx) && ctx.localHasMember(name))) report('suspect', idx, `.${name}`, { member: name });
       else unresolved++;
       return null;
     }
@@ -1013,16 +1059,19 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     return { found: false, type: null };
   }
 
+  // A declaration-only file never adds members to a plugin type of the same name.
+  const ownsType = (local) => !declOnly || local.fromDecls;
+
   function declare(name, type) {
     const sc = scopes[scopes.length - 1];
     if (parens.length) { parens[parens.length - 1].set(name, type); return; }
     if (sc.kind === 'class' && sc.typeName) {
       const local = ctx.localType(sc.classKey ?? sc.typeName);
-      if (local && !local.ambiguous) local.members.set(name, type);
+      if (local && !local.ambiguous && ownsType(local)) local.members.set(name, type);
       return;
     }
     sc.syms.set(name, type);
-    if (sc.kind !== 'block') addGlobal(ctx.globals, name, type);
+    if (sc.kind !== 'block') addGlobal(ctx.globals, name, type, declOnly);
   }
 
   function declareAdditionalMembers(start, type) {
@@ -1103,11 +1152,11 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       const classScope = scopes.at(-1)?.kind === 'class' ? scopes.at(-1) : null;
       if (classScope) {
         const local = ctx.localType(classScope.classKey ?? classScope.typeName);
-        if (local && !local.ambiguous) local.methods.set(name, methodType);
+        if (local && !local.ambiguous && ownsType(local)) local.methods.set(name, methodType);
       }
       else {
         const namespaces = scopes.at(-1)?.namespaceKey?.split('::').filter(Boolean) ?? [];
-        addGlobal(ctx.funcs, [...namespaces, name].join('::'), methodType);
+        addGlobal(ctx.funcs, [...namespaces, name].join('::'), methodType, declOnly);
       }
     } else {
       declare(name, type);
@@ -1280,9 +1329,17 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     }
   }
 
+  // The named cast whose operand is the literal at i, also when the literal sits in extra parentheses.
+  function namedCastOperand(i) {
+    const cast = castAt[i];
+    if (!cast) return null;
+    for (let s = cast.argStart; s < i; s++) if (T[s] !== '(' || close[s] !== i + (i - s)) return null;
+    return cast;
+  }
+
   function isPointerAddressCast(i) {
     if (T[i - 1] !== '(' && T[i - 1] !== ')') return false;
-    const namedCast = castAt[i];
+    const namedCast = namedCastOperand(i);
     if (namedCast) return targetCanHoldAddress(namedCast.type, namedCast.kind, namedCast.text);
     // C-style cast: (Type*)value or (std::uintptr_t)value.
     if (T[i - 1] === '(' && T[i - 2] === ')') {
@@ -1311,7 +1368,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
   }
 
   function isWideIntegerCast(i) {
-    const namedCast = castAt[i];
+    const namedCast = namedCastOperand(i);
     if (namedCast) return isWideIntegerTarget(namedCast.type, namedCast.text);
     if (T[i - 1] === ')' && close[i - 1] >= 0) {
       const open = close[i - 1];
@@ -1426,7 +1483,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       }
       const thisType = kind === 'class' ? classKey : methodOwner ?? parent.thisType;
       const isConstructor = methodInfo && methodInfo.methodName === methodInfo.owner.split('::').at(-1);
-      const hasInitializerList = isConstructor && head.slice(methodInfo.close + 1).some((token) => token === ':');
+      const hasInitializerList = isConstructor && T.slice(methodInfo.close + 1, i).some((token) => token === ':');
       const isBracedInitializer = hasInitializerList && isName(T[prev]) && T[prev] !== 'final';
       if (isBracedInitializer && !parent.pendingMethodOwner) {
         parent.pendingMethodOwner = methodInfo.owner;
@@ -1438,7 +1495,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     } else if (t === '}') { if (scopes.length > 1) scopes.pop(); }
     else if (t === ';') lastParen = null;
 
-    if (collect && t === 'SR_SIZE' && T[i + 1] === '(' && T[i - 1] === '=' && isIdent(T[i - 2])) {
+    if (collect && !declOnly && t === 'SR_SIZE' && T[i + 1] === '(' && T[i - 1] === '=' && isIdent(T[i - 2])) {
       let p = i + 2;
       if (T[p] === 'SDK' && T[p + 1] === '::') p += 2;
       if (isIdent(T[p])) {
@@ -1450,7 +1507,7 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
     if (t === 'SR_SIZE_CHECK' && T[i + 1] === '(') {
       let p = i + 2;
       if (T[p] === 'SDK' && T[p + 1] === '::') p += 2;
-      if (isIdent(T[p])) ctx.sizeChecked.add(T[p]);
+      if (isIdent(T[p]) && !declOnly) ctx.sizeChecked.add(T[p]);
     }
 
     if (t === 'namespace') parseNamespaceAlias(i);
@@ -1470,12 +1527,17 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
       if (T[end] === '{') {
       const preBase = T.slice(i + 1, end);
       const colon = preBase.indexOf(':');
-      const nameParts = (colon >= 0 ? preBase.slice(0, colon) : preBase).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
+      const head = colon >= 0 ? preBase.slice(0, colon) : preBase;
+      const specialization = head.indexOf('<'); // template arguments are not the name: struct Gen<T, char> {
+      const nameParts = (specialization >= 0 ? head.slice(0, specialization) : head).filter((token) => isName(token) && !['final', 'alignas', '__declspec'].includes(token));
       const name = nameParts.at(-1) ?? T[i + 1];
       const qualifiedName = qualifiedLocalName(name);
       let qualified = ctx.localTypesQualified.get(qualifiedName);
+      // A plugin type wins over a declaration-only type of the same name: the latter is ignored.
+      const shadowed = declOnly && qualified && !qualified.fromDecls;
+      if (!shadowed) {
       if (!qualified) {
-        qualified = { members: new Map(), methods: new Map(), definitions: 0, ambiguous: false, base: null };
+        qualified = { members: new Map(), methods: new Map(), definitions: 0, ambiguous: false, base: null, fromDecls: declOnly };
         ctx.localTypesQualified.set(qualifiedName, qualified);
       }
       else {
@@ -1488,16 +1550,17 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
         const base = preBase.slice(colon + 1).find((token) => isName(token) && !['public', 'private', 'protected', 'virtual'].includes(token));
         if (base) qualified.base = base;
       }
-      if (!ctx.localTypes.has(name)) ctx.localTypes.set(name, qualified);
-      else if (ctx.localTypes.get(name) !== qualified) {
-        const unqualified = ctx.localTypes.get(name);
-        if (!unqualified.ambiguous) ctx.localTypes.set(name, { members: new Map(), methods: new Map(), definitions: 2, ambiguous: true, base: null });
+      const unqualified = ctx.localTypes.get(name);
+      if (!unqualified) ctx.localTypes.set(name, qualified);
+      else if (unqualified !== qualified && !(declOnly && !unqualified.fromDecls)) {
+        if (!unqualified.ambiguous) ctx.localTypes.set(name, { members: new Map(), methods: new Map(), definitions: 2, ambiguous: true, base: null, fromDecls: declOnly });
+      }
       }
       }
     }
     if (t === 'reinterpret_cast' && T[i + 1] === '<') {
       const r = parseTypeArgs(T, i + 1, 0);
-      if (r && ctx.localTypes.has(r.args[0].n)) report('overlay', i, `reinterpret_cast<${r.args[0].n}*>`, { struct: r.args[0].n });
+      if (r && ctx.localTypes.has(r.args[0].n) && !ctx.localTypes.get(r.args[0].n).fromDecls) report('overlay', i, `reinterpret_cast<${r.args[0].n}*>`, { struct: r.args[0].n });
     }
 
     if (isNumber(t)) { checkOffset(i); continue; }
@@ -1567,20 +1630,27 @@ function pathRoot(file, sources) {
   }
 }
 
-export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index = null, operationStats = null }) {
+export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = 'auto', index = null, operationStats = null }) {
   const allow = loadAllow(allowFile);
   const idx = index ?? loadSdkIndex(sdkDir);
   const ctx = new Context({ index: idx, allow, plugin });
   const files = listSources(sources);
-  const codes = files.map((f) => {
+  // Declaration-only roots: parsed to register types, never reported and never part of the migrated check.
+  const sameFile = (a, b) => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+  const declFiles = listSources(decls.filter((d) => existsSync(d))).filter((f) => !files.some((g) => sameFile(f, g)));
+  const codes = [...files, ...declFiles].map((f, i) => {
     const code = stripNonCode(readFileSync(f, 'utf8'));
-    return { file: f, code, tokens: prepareFile(code, operationStats) };
+    return { file: f, code, tokens: prepareFile(code, operationStats), declOnly: i >= files.length };
   });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');
-  const migrated = codes.some((c) => declaresMigrated(c.code));
+  const scan = (c, collect, registerTypes) => {
+    if (operationStats) operationStats.scanFiles = (operationStats.scanFiles ?? 0) + 1;
+    return scanFile(ctx, rel(c.file), c, collect, registerTypes);
+  };
+  const migrated = codes.some((c) => !c.declOnly && declaresMigrated(c.code));
   const forwardRefs = new Map();
   for (const c of codes) {
-    const result = scanFile(ctx, rel(c.file), c, true);
+    const result = scan(c, true);
     forwardRefs.set(c.file, result.forwardTypeRefs);
   }
   const resolvesLater = (name) => {
@@ -1591,13 +1661,14 @@ export function check({ plugin, sdkDir, sources, allowFile, mode = 'auto', index
   // Only replay files that referenced an alias or source type before its declaration.
   for (const c of codes) {
     if (![...(forwardRefs.get(c.file) ?? [])].some(resolvesLater)) continue;
-    scanFile(ctx, rel(c.file), c, true, false);
+    scan(c, true, false);
   }
   // SR_SIZE_CHECK lists are plugin-wide; they are complete after the first pass.
   const all = [];
   let unresolved = 0;
   for (const c of codes) {
-    const r = scanFile(ctx, rel(c.file), c, false);
+    if (c.declOnly) continue;
+    const r = scan(c, false);
     all.push(...r.findings);
     unresolved += r.unresolved;
   }
@@ -1623,22 +1694,23 @@ export function formatFinding(f, severity, prefix = '') {
 }
 
 function parseArgs(argv) {
-  const o = { source: [], mode: 'auto' };
+  const o = { source: [], decls: [], mode: 'auto' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const v = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
     if (a === '--plugin') o.plugin = v();
     else if (a === '--sdk') o.sdk = v();
     else if (a === '--source') o.source.push(v());
+    else if (a === '--decls') o.decls.push(v());
     else if (a === '--allow') o.allow = v();
     else if (a === '--mode') o.mode = v();
     else if (a === '--json') o.json = v();
     else throw new Error(`unknown argument ${a}`);
   }
-  if (!o.plugin || !o.sdk || !o.source.length) throw new Error('usage: rule3-check.mjs --plugin <name> --sdk <dir> --source <dir>... [--allow f] [--mode auto|enforce|report] [--json f]');
+  if (!o.plugin || !o.sdk || !o.source.length) throw new Error('usage: rule3-check.mjs --plugin <name> --sdk <dir> --source <dir>... [--decls <dir>...] [--allow f] [--mode auto|enforce|report] [--json f]');
   if (!['auto', 'enforce', 'report'].includes(o.mode)) throw new Error(`--mode ${o.mode}: use auto, enforce or report`);
   o.allow ??= join(dirname(fileURLToPath(import.meta.url)), 'rule3-allow.json');
-  for (const [k, p] of [['--sdk', o.sdk], ...o.source.map((s) => ['--source', s]), ['--allow', o.allow]]) if (!existsSync(p)) throw new Error(`${k} ${p}: not found`);
+  for (const [k, p] of [['--sdk', o.sdk], ...o.source.map((s) => ['--source', s]), ...o.decls.map((d) => ['--decls', d]), ['--allow', o.allow]]) if (!existsSync(p)) throw new Error(`${k} ${p}: not found`);
   return o;
 }
 
@@ -1647,7 +1719,7 @@ export function main(argv) {
   try { o = parseArgs(argv); } catch (e) { process.stderr.write(`rule3-check: ${e.message}\n`); return EXIT_USAGE; }
   let r;
   try {
-    r = check({ plugin: o.plugin, sdkDir: o.sdk, sources: o.source.map((s) => s.replace(/[\\/]+$/, '') || s), allowFile: o.allow, mode: o.mode });
+    r = check({ plugin: o.plugin, sdkDir: o.sdk, sources: o.source.map((s) => s.replace(/[\\/]+$/, '') || s), decls: o.decls.map((s) => s.replace(/[\\/]+$/, '') || s), allowFile: o.allow, mode: o.mode });
   } catch (e) { process.stderr.write(`rule3-check: ${e.message}\n`); return EXIT_USAGE; }
   const base = o.source.length === 1 ? o.source[0].replace(/[\\/]+$/, '') + sep : '';
   const sev = r.enforced ? 'error' : 'warning';

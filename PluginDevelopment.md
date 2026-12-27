@@ -1493,7 +1493,7 @@ see this, so the tool reads the plugin's sources against the Game-SDK headers an
 | Kind | What it flags |
 |------|---------------|
 | `member` | `->m` or `.m` where `m` is declared on a game class or struct (looked up through the base classes) |
-| `suspect` | the same on a receiver the scan could not type, when `m` is declared only on game classes |
+| `suspect` | the same on a receiver the scan could not type, when `m` is declared only on game classes. Not typed: an `auto` it could not follow, a `void*`, or a type name the scan never sees declared. A receiver of a type declared in the scanned sources (your own structs or the `--decls` headers) is checked against that type's own members instead. A template parameter stays a suspect unless one of those types also declares `m`. |
 | `sizeof` | `sizeof`, `alignof` or `offsetof` of a game type |
 | `stride` | `TArray`, `TSet`, `TMap` or `TSparseArray` of a game struct held by value |
 | `byvalue` | a game struct held, copied or passed by value |
@@ -1506,9 +1506,11 @@ UMG, GameplayAbilities, MassEntity and so on) are not flagged; every other packa
 
 Run it from the plugin's repository:
 
-    node <PluginSDK>/tools/rule3-check.mjs --plugin <Name> --sdk <Game-SDK>/Client/SDK --source <plugin dir>
+    node <PluginSDK>/tools/rule3-check.mjs --plugin <Name> --sdk <Game-SDK>/Client/SDK --source <plugin dir> [--decls <Plugin SDK include dir>]
 
 A plugin that imports `tools\Rule3Check.targets` from its `Shared.props` runs it before compile.
+The build also reads the Plugin SDK include dir for type declarations only (`--decls`); findings come
+from the plugin's own sources.
 `--mode` is `auto` (default), `enforce` or `report`: in `auto` the findings are warnings until the
 plugin defines `PLUGIN_MAP_MIGRATED`, then they fail the build. `--json <file>` writes the result.
 Output lines use the MSBuild error format. Exit codes: 0 pass, 3 findings under enforce, 2 bad usage.
