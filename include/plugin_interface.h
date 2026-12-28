@@ -1041,8 +1041,8 @@
 //      declared need: ask through PluginOptDeclareKeyUse, PluginOptClearDeclaredKeyUse
 //      and the PluginOpt accessors for the mode calls, or use the PluginDeclareKeyUse
 //      style wrappers, which do nothing on an older loader.
-//      DeclareFullTakeover and DeclareSharedKey follow at offsets 128 and 136 (the
-//      struct is 144 bytes; IsKeyInputLive follows at 144, 152 bytes): the loader keeps one mod's keys from another mod while
+//      DeclareFullTakeover (128), DeclareSharedKey (136) and IsKeyInputLive (144) follow; the
+//      table is 152 bytes. With them the loader keeps one mod's keys from another mod while
 //      a mode is on. A loader that has them answers true to IsModeActive("loader.holds-keys");
 //      the accessors and wrappers check that, so a loader with the 128-byte table is safe.
 // --- v85 ---
