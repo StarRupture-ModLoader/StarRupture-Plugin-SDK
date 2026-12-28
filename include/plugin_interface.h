@@ -1033,9 +1033,14 @@
 // v85 (2026-12-27): Adds IPluginInputEvents::DeclareKeyUse and ClearDeclaredKeyUse,
 //      appended after IsKeyHeld at offsets 72 and 80: a plugin tells the loader
 //      about a key or mouse combination it reads itself, so the Keys page can list
-//      it and flag clashes. Display only: the loader never dispatches it. Optional
-//      use needs no higher declared need: ask through PluginOptDeclareKeyUse and
-//      PluginOptClearDeclaredKeyUse.
+//      it and flag clashes. Display only: the loader never dispatches it.
+//      DeclareKeyUse takes a third argument, the key mode the key works in (null:
+//      always). Key modes are named on/off states: DeclareMode, SetMode,
+//      IsModeActive, RegisterOnModeChanged and UnregisterOnModeChanged follow at
+//      offsets 88 to 120 (the struct is 128 bytes). Optional use needs no higher
+//      declared need: ask through PluginOptDeclareKeyUse, PluginOptClearDeclaredKeyUse
+//      and the PluginOpt accessors for the mode calls, or use the PluginDeclareKeyUse
+//      style wrappers, which do nothing on an older loader.
 // --- v85 ---
 //
 #define PLUGIN_INTERFACE_VERSION_MIN 70
@@ -2113,6 +2118,10 @@ struct PluginMouseWheelEvent
 // Called on the thread that pumps the game window's messages (the game thread).
 typedef bool (*PluginMouseWheelCallback)(const PluginMouseWheelEvent* event, void* userData);
 
+// v85. A key mode changed: its name, the state it ended the game tick in, userData.
+// Called on the game thread, once per tick; the name is valid during the call.
+typedef void (*PluginModeChangedCallback)(const char* mode, bool on, void* userData);
+
 struct IPluginInputEvents
 {
 	// v15 — register by enum; fires on key transition regardless of modifier state.
@@ -2183,10 +2192,38 @@ struct IPluginInputEvents
 	// Raise PLUGIN_NEEDS_INTERFACE to 85 to use these, or ask through
 	// PluginOptDeclareKeyUse and PluginOptClearDeclaredKeyUse on an older loader.
 #if PLUGIN_NEEDS_INTERFACE >= 85
-	void (*DeclareKeyUse)(const char* combo, const char* description);   // since v85
+	// mode: the key mode the key works in (see DeclareMode), or null or empty for
+	// "always". One declaration is one combo in one mode: a combo that means
+	// different things in different modes is declared once per mode. A mode name
+	// that is not declared yet is fine; it is looked up when read. A name that is
+	// not a valid mode name is ignored.
+	void (*DeclareKeyUse)(const char* combo, const char* description, const char* mode);   // since v85
 	// Remove every declaration this plugin made. Call it before re-declaring when
-	// a setting changes the combo.
+	// a setting changes the combo (a rebind does not tell the loader).
 	void (*ClearDeclaredKeyUse)();                                       // since v85
+
+	// v85 -- key modes. A mode is a named on/off state, a lowercase dotted path
+	// ("editor", "editor.selecting"; a-z 0-9 _ - and dots, 1 to 48 characters, no
+	// empty part). The part before the last dot is its parent, and a mode that is
+	// on counts its parents on. Two modes of one plugin under one parent switch
+	// each other off. The loader owns world, pause, menu, menu.map, menu.inventory,
+	// menu.station, build-menu and overlay and sets them itself. building and drone
+	// are shared: any plugin may SetMode them as a reporter (on while any plugin
+	// says on or any child is on) and may declare children under them. Any other
+	// first name belongs to the plugin that declares it first. A name another
+	// plugin owns is refused (logged once). The owner is the plugin DLL that makes
+	// the call; do not make a call the very last thing a function does.
+	void (*DeclareMode)(const char* name, const char* label);                                  // since v85
+	// Switches a mode on or off. Game thread; a mode left on is cleared when the plugin
+	// is unloaded, reloaded or switched off.
+	void (*SetMode)(const char* name, bool on);                                                // since v85
+	// True while the mode is on, parents counted; false for an unknown name. Any thread.
+	bool (*IsModeActive)(const char* name);                                                    // since v85
+	// Called on the game thread, once per tick, for each change of the named mode ("*":
+	// every mode), with the state it ended the tick in. (callback, userData) is the
+	// identity. Asking for a name under menu makes the loader read the menu layer.
+	void (*RegisterOnModeChanged)(const char* name, PluginModeChangedCallback callback, void* userData);   // since v85
+	void (*UnregisterOnModeChanged)(PluginModeChangedCallback callback, void* userData);       // since v85
 #endif
 };
 
@@ -2195,7 +2232,12 @@ static_assert(offsetof(IPluginInputEvents, IsKeyHeld)            == 64, "v72 sta
 #if PLUGIN_NEEDS_INTERFACE >= 85
 static_assert(offsetof(IPluginInputEvents, DeclareKeyUse)        == 72, "v85 starts where v72 ended");
 static_assert(offsetof(IPluginInputEvents, ClearDeclaredKeyUse)  == 80, "v85 second slot");
-static_assert(sizeof(IPluginInputEvents)                         == 88, "v85 layout");
+static_assert(offsetof(IPluginInputEvents, DeclareMode)          == 88, "v85 modes");
+static_assert(offsetof(IPluginInputEvents, SetMode)              == 96, "v85 modes");
+static_assert(offsetof(IPluginInputEvents, IsModeActive)         == 104, "v85 modes");
+static_assert(offsetof(IPluginInputEvents, RegisterOnModeChanged)   == 112, "v85 modes");
+static_assert(offsetof(IPluginInputEvents, UnregisterOnModeChanged) == 120, "v85 modes");
+static_assert(sizeof(IPluginInputEvents)                         == 128, "v85 layout");
 #else
 static_assert(sizeof(IPluginInputEvents)                         == 72, "v72 layout");
 #endif
@@ -4740,6 +4782,11 @@ constexpr size_t PLUGIN_OPT_OFFSET_SEND_TO_CLIENT_PLUGIN  = 160;    // IPluginNe
 constexpr size_t PLUGIN_OPT_OFFSET_PARAM_BLOCKS           = 224;    // IPluginHooks::ParamBlocks, v84
 constexpr size_t PLUGIN_OPT_OFFSET_DECLARE_KEY_USE        = 72;     // IPluginInputEvents::DeclareKeyUse, v85
 constexpr size_t PLUGIN_OPT_OFFSET_CLEAR_DECLARED_KEY_USE = 80;     // IPluginInputEvents::ClearDeclaredKeyUse, v85
+constexpr size_t PLUGIN_OPT_OFFSET_DECLARE_MODE           = 88;     // IPluginInputEvents::DeclareMode, v85
+constexpr size_t PLUGIN_OPT_OFFSET_SET_MODE               = 96;     // IPluginInputEvents::SetMode, v85
+constexpr size_t PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE         = 104;    // IPluginInputEvents::IsModeActive, v85
+constexpr size_t PLUGIN_OPT_OFFSET_REGISTER_MODE_CHANGED  = 112;    // IPluginInputEvents::RegisterOnModeChanged, v85
+constexpr size_t PLUGIN_OPT_OFFSET_UNREGISTER_MODE_CHANGED = 120;   // IPluginInputEvents::UnregisterOnModeChanged, v85
 
 #if PLUGIN_NEEDS_INTERFACE >= 77
 static_assert(offsetof(IPluginHooks, Images) == PLUGIN_OPT_OFFSET_IMAGES, "optional offset: Images");
@@ -4770,6 +4817,11 @@ static_assert(offsetof(IPluginHooks, ParamBlocks) == PLUGIN_OPT_OFFSET_PARAM_BLO
 #if PLUGIN_NEEDS_INTERFACE >= 85
 static_assert(offsetof(IPluginInputEvents, DeclareKeyUse) == PLUGIN_OPT_OFFSET_DECLARE_KEY_USE, "optional offset: DeclareKeyUse");
 static_assert(offsetof(IPluginInputEvents, ClearDeclaredKeyUse) == PLUGIN_OPT_OFFSET_CLEAR_DECLARED_KEY_USE, "optional offset: ClearDeclaredKeyUse");
+static_assert(offsetof(IPluginInputEvents, DeclareMode) == PLUGIN_OPT_OFFSET_DECLARE_MODE, "optional offset: DeclareMode");
+static_assert(offsetof(IPluginInputEvents, SetMode) == PLUGIN_OPT_OFFSET_SET_MODE, "optional offset: SetMode");
+static_assert(offsetof(IPluginInputEvents, IsModeActive) == PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE, "optional offset: IsModeActive");
+static_assert(offsetof(IPluginInputEvents, RegisterOnModeChanged) == PLUGIN_OPT_OFFSET_REGISTER_MODE_CHANGED, "optional offset: RegisterOnModeChanged");
+static_assert(offsetof(IPluginInputEvents, UnregisterOnModeChanged) == PLUGIN_OPT_OFFSET_UNREGISTER_MODE_CHANGED, "optional offset: UnregisterOnModeChanged");
 #endif
 
 // The slot of a table at a byte offset, read only after PluginHostHas said the table has it.
@@ -4870,8 +4922,13 @@ inline IPluginParamBlocks* PluginOptParamBlocks(const IPluginHooks* hooks)
 #endif
 
 #if PLUGIN_OPTIONAL_INTERFACE >= 85
-typedef void (*PluginDeclareKeyUseFunc)(const char* combo, const char* description);
+typedef void (*PluginDeclareKeyUseFunc)(const char* combo, const char* description, const char* mode);
 typedef void (*PluginClearDeclaredKeyUseFunc)();
+typedef void (*PluginDeclareModeFunc)(const char* name, const char* label);
+typedef void (*PluginSetModeFunc)(const char* name, bool on);
+typedef bool (*PluginIsModeActiveFunc)(const char* name);
+typedef void (*PluginRegisterOnModeChangedFunc)(const char* name, PluginModeChangedCallback callback, void* userData);
+typedef void (*PluginUnregisterOnModeChangedFunc)(PluginModeChangedCallback callback, void* userData);
 
 // IPluginInputEvents::DeclareKeyUse and ClearDeclaredKeyUse. Null on an older loader.
 inline PluginDeclareKeyUseFunc PluginOptDeclareKeyUse(const IPluginInputEvents* input)
@@ -4882,6 +4939,73 @@ inline PluginDeclareKeyUseFunc PluginOptDeclareKeyUse(const IPluginInputEvents* 
 inline PluginClearDeclaredKeyUseFunc PluginOptClearDeclaredKeyUse(const IPluginInputEvents* input)
 {
 	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginClearDeclaredKeyUseFunc>(input, PLUGIN_OPT_OFFSET_CLEAR_DECLARED_KEY_USE) : nullptr;
+}
+
+// IPluginInputEvents::DeclareMode, SetMode, IsModeActive, RegisterOnModeChanged and
+// UnregisterOnModeChanged. Null on an older loader.
+inline PluginDeclareModeFunc PluginOptDeclareMode(const IPluginInputEvents* input)
+{
+	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginDeclareModeFunc>(input, PLUGIN_OPT_OFFSET_DECLARE_MODE) : nullptr;
+}
+
+inline PluginSetModeFunc PluginOptSetMode(const IPluginInputEvents* input)
+{
+	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginSetModeFunc>(input, PLUGIN_OPT_OFFSET_SET_MODE) : nullptr;
+}
+
+inline PluginIsModeActiveFunc PluginOptIsModeActive(const IPluginInputEvents* input)
+{
+	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginIsModeActiveFunc>(input, PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE) : nullptr;
+}
+
+inline PluginRegisterOnModeChangedFunc PluginOptRegisterOnModeChanged(const IPluginInputEvents* input)
+{
+	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginRegisterOnModeChangedFunc>(input, PLUGIN_OPT_OFFSET_REGISTER_MODE_CHANGED) : nullptr;
+}
+
+inline PluginUnregisterOnModeChangedFunc PluginOptUnregisterOnModeChanged(const IPluginInputEvents* input)
+{
+	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginUnregisterOnModeChangedFunc>(input, PLUGIN_OPT_OFFSET_UNREGISTER_MODE_CHANGED) : nullptr;
+}
+
+// Wrappers for plugins that want the key mode calls without checking each accessor.
+// Each does nothing (false for the query) on a loader older than 85. The loader finds
+// the calling plugin from the return address, so each wrapper does a little work after
+// the call: that keeps it from becoming a jump, which would hide the plugin.
+inline void PluginKeyModesAfterCall() { static volatile int s_after; s_after = 0; }
+
+inline void PluginDeclareKeyUse(const IPluginInputEvents* input, const char* combo, const char* description, const char* mode = nullptr)
+{
+	if (PluginDeclareKeyUseFunc f = PluginOptDeclareKeyUse(input)) { f(combo, description, mode); PluginKeyModesAfterCall(); }
+}
+
+inline void PluginDeclareMode(const IPluginInputEvents* input, const char* name, const char* label)
+{
+	if (PluginDeclareModeFunc f = PluginOptDeclareMode(input)) { f(name, label); PluginKeyModesAfterCall(); }
+}
+
+inline void PluginSetMode(const IPluginInputEvents* input, const char* name, bool on)
+{
+	if (PluginSetModeFunc f = PluginOptSetMode(input)) { f(name, on); PluginKeyModesAfterCall(); }
+}
+
+inline bool PluginIsModeActive(const IPluginInputEvents* input, const char* name)
+{
+	PluginIsModeActiveFunc f = PluginOptIsModeActive(input);
+	if (!f) return false;
+	const bool on = f(name);
+	PluginKeyModesAfterCall();
+	return on;
+}
+
+inline void PluginRegisterOnModeChanged(const IPluginInputEvents* input, const char* name, PluginModeChangedCallback callback, void* userData)
+{
+	if (PluginRegisterOnModeChangedFunc f = PluginOptRegisterOnModeChanged(input)) f(name, callback, userData);
+}
+
+inline void PluginUnregisterOnModeChanged(const IPluginInputEvents* input, PluginModeChangedCallback callback, void* userData)
+{
+	if (PluginUnregisterOnModeChangedFunc f = PluginOptUnregisterOnModeChanged(input)) f(callback, userData);
 }
 #endif
 
