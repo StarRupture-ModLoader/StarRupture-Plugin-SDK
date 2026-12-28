@@ -2220,8 +2220,9 @@ struct IPluginInputEvents
 	// True while the mode is on, parents counted; false for an unknown name. Any thread.
 	bool (*IsModeActive)(const char* name);                                                    // since v85
 	// Called on the game thread, once per tick, for each change of the named mode ("*":
-	// every mode), with the state it ended the tick in. (callback, userData) is the
-	// identity. Asking for a name under menu makes the loader read the menu layer.
+	// every mode), with the state it ended the tick in. A named mode that is already on
+	// when you register is reported once, as on, on the next tick. (callback, userData)
+	// is the identity. Asking for a name under menu makes the loader read the menu layer.
 	void (*RegisterOnModeChanged)(const char* name, PluginModeChangedCallback callback, void* userData);   // since v85
 	void (*UnregisterOnModeChanged)(PluginModeChangedCallback callback, void* userData);       // since v85
 #endif
