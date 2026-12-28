@@ -1041,6 +1041,10 @@
 //      declared need: ask through PluginOptDeclareKeyUse, PluginOptClearDeclaredKeyUse
 //      and the PluginOpt accessors for the mode calls, or use the PluginDeclareKeyUse
 //      style wrappers, which do nothing on an older loader.
+//      DeclareFullTakeover and DeclareSharedKey follow at offsets 128 and 136 (the
+//      struct is 144 bytes; IsKeyInputLive follows at 144, 152 bytes): the loader keeps one mod's keys from another mod while
+//      a mode is on. A loader that has them answers true to IsModeActive("loader.holds-keys");
+//      the accessors and wrappers check that, so a loader with the 128-byte table is safe.
 // --- v85 ---
 //
 #define PLUGIN_INTERFACE_VERSION_MIN 70
@@ -2225,6 +2229,19 @@ struct IPluginInputEvents
 	// is the identity. Asking for a name under menu makes the loader read the menu layer.
 	void (*RegisterOnModeChanged)(const char* name, PluginModeChangedCallback callback, void* userData);   // since v85
 	void (*UnregisterOnModeChanged)(PluginModeChangedCallback callback, void* userData);       // since v85
+
+	// v85, appended at 128 and 136 -- plugins reach these through PluginDeclareFullTakeover and
+	// PluginDeclareSharedKey (or the PluginOpt accessors), which check that this loader has them.
+	// Call after DeclareMode, by the mode's owner. While the mode is on, no other plugin's key
+	// is delivered (the loader's own keys always work). Lasts until the plugin unloads.
+	void (*DeclareFullTakeover)(const char* mode);                                             // since v85
+	// This plugin and the plugin named otherMod (its PluginInfo::name, any case) use combo
+	// together on purpose: neither holds the other's key back. One side is enough.
+	void (*DeclareSharedKey)(const char* combo, const char* otherMod);                         // since v85
+	// True while key input can be read: the overlay host has found the game window, which is when
+	// IsKeyHeld can answer and key callbacks are dispatched. False with the overlay off and before its
+	// first frame. A mod that polls keys itself keeps polling when it is false. Any thread; allocates nothing.
+	bool (*IsKeyInputLive)();                                                                  // since v85 (offset 144)
 #endif
 };
 
@@ -2238,7 +2255,10 @@ static_assert(offsetof(IPluginInputEvents, SetMode)              == 96, "v85 mod
 static_assert(offsetof(IPluginInputEvents, IsModeActive)         == 104, "v85 modes");
 static_assert(offsetof(IPluginInputEvents, RegisterOnModeChanged)   == 112, "v85 modes");
 static_assert(offsetof(IPluginInputEvents, UnregisterOnModeChanged) == 120, "v85 modes");
-static_assert(sizeof(IPluginInputEvents)                         == 128, "v85 layout");
+static_assert(offsetof(IPluginInputEvents, DeclareFullTakeover)  == 128, "v85 key hold-back");
+static_assert(offsetof(IPluginInputEvents, DeclareSharedKey)     == 136, "v85 key hold-back");
+static_assert(offsetof(IPluginInputEvents, IsKeyInputLive)       == 144, "v85 key input state");
+static_assert(sizeof(IPluginInputEvents)                         == 152, "v85 layout");
 #else
 static_assert(sizeof(IPluginInputEvents)                         == 72, "v72 layout");
 #endif
@@ -4788,6 +4808,9 @@ constexpr size_t PLUGIN_OPT_OFFSET_SET_MODE               = 96;     // IPluginIn
 constexpr size_t PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE         = 104;    // IPluginInputEvents::IsModeActive, v85
 constexpr size_t PLUGIN_OPT_OFFSET_REGISTER_MODE_CHANGED  = 112;    // IPluginInputEvents::RegisterOnModeChanged, v85
 constexpr size_t PLUGIN_OPT_OFFSET_UNREGISTER_MODE_CHANGED = 120;   // IPluginInputEvents::UnregisterOnModeChanged, v85
+constexpr size_t PLUGIN_OPT_OFFSET_DECLARE_FULL_TAKEOVER  = 128;    // IPluginInputEvents::DeclareFullTakeover, v85
+constexpr size_t PLUGIN_OPT_OFFSET_DECLARE_SHARED_KEY     = 136;    // IPluginInputEvents::DeclareSharedKey, v85
+constexpr size_t PLUGIN_OPT_OFFSET_IS_KEY_INPUT_LIVE      = 144;    // IPluginInputEvents::IsKeyInputLive, v85
 
 #if PLUGIN_NEEDS_INTERFACE >= 77
 static_assert(offsetof(IPluginHooks, Images) == PLUGIN_OPT_OFFSET_IMAGES, "optional offset: Images");
@@ -4823,6 +4846,9 @@ static_assert(offsetof(IPluginInputEvents, SetMode) == PLUGIN_OPT_OFFSET_SET_MOD
 static_assert(offsetof(IPluginInputEvents, IsModeActive) == PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE, "optional offset: IsModeActive");
 static_assert(offsetof(IPluginInputEvents, RegisterOnModeChanged) == PLUGIN_OPT_OFFSET_REGISTER_MODE_CHANGED, "optional offset: RegisterOnModeChanged");
 static_assert(offsetof(IPluginInputEvents, UnregisterOnModeChanged) == PLUGIN_OPT_OFFSET_UNREGISTER_MODE_CHANGED, "optional offset: UnregisterOnModeChanged");
+static_assert(offsetof(IPluginInputEvents, DeclareFullTakeover) == PLUGIN_OPT_OFFSET_DECLARE_FULL_TAKEOVER, "optional offset: DeclareFullTakeover");
+static_assert(offsetof(IPluginInputEvents, DeclareSharedKey) == PLUGIN_OPT_OFFSET_DECLARE_SHARED_KEY, "optional offset: DeclareSharedKey");
+static_assert(offsetof(IPluginInputEvents, IsKeyInputLive) == PLUGIN_OPT_OFFSET_IS_KEY_INPUT_LIVE, "optional offset: IsKeyInputLive");
 #endif
 
 // The slot of a table at a byte offset, read only after PluginHostHas said the table has it.
@@ -4930,6 +4956,9 @@ typedef void (*PluginSetModeFunc)(const char* name, bool on);
 typedef bool (*PluginIsModeActiveFunc)(const char* name);
 typedef void (*PluginRegisterOnModeChangedFunc)(const char* name, PluginModeChangedCallback callback, void* userData);
 typedef void (*PluginUnregisterOnModeChangedFunc)(PluginModeChangedCallback callback, void* userData);
+typedef void (*PluginDeclareFullTakeoverFunc)(const char* mode);
+typedef void (*PluginDeclareSharedKeyFunc)(const char* combo, const char* otherMod);
+typedef bool (*PluginIsKeyInputLiveFunc)();
 
 // IPluginInputEvents::DeclareKeyUse and ClearDeclaredKeyUse. Null on an older loader.
 inline PluginDeclareKeyUseFunc PluginOptDeclareKeyUse(const IPluginInputEvents* input)
@@ -4969,6 +4998,34 @@ inline PluginUnregisterOnModeChangedFunc PluginOptUnregisterOnModeChanged(const 
 	return (input && PluginHostHas(85)) ? PluginOptSlot<PluginUnregisterOnModeChangedFunc>(input, PLUGIN_OPT_OFFSET_UNREGISTER_MODE_CHANGED) : nullptr;
 }
 
+// IPluginInputEvents::DeclareFullTakeover and DeclareSharedKey. Null on a loader older than 85
+// and on one whose 85 table stops at 128 bytes: such a loader does not answer true to the
+// reserved mode "loader.holds-keys", and slots 128 and 136 are then not in the table.
+inline PluginDeclareFullTakeoverFunc PluginOptDeclareFullTakeover(const IPluginInputEvents* input)
+{
+	if (!input || !PluginHostHas(85)) return nullptr;
+	const PluginIsModeActiveFunc isActive = PluginOptSlot<PluginIsModeActiveFunc>(input, PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE);
+	if (!isActive || !isActive("loader.holds-keys")) return nullptr;
+	return PluginOptSlot<PluginDeclareFullTakeoverFunc>(input, PLUGIN_OPT_OFFSET_DECLARE_FULL_TAKEOVER);
+}
+
+inline PluginDeclareSharedKeyFunc PluginOptDeclareSharedKey(const IPluginInputEvents* input)
+{
+	if (!input || !PluginHostHas(85)) return nullptr;
+	const PluginIsModeActiveFunc isActive = PluginOptSlot<PluginIsModeActiveFunc>(input, PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE);
+	if (!isActive || !isActive("loader.holds-keys")) return nullptr;
+	return PluginOptSlot<PluginDeclareSharedKeyFunc>(input, PLUGIN_OPT_OFFSET_DECLARE_SHARED_KEY);
+}
+
+// IPluginInputEvents::IsKeyInputLive. Null on a loader whose table is shorter than 152 bytes.
+inline PluginIsKeyInputLiveFunc PluginOptIsKeyInputLive(const IPluginInputEvents* input)
+{
+	if (!input || !PluginHostHas(85)) return nullptr;
+	const PluginIsModeActiveFunc isActive = PluginOptSlot<PluginIsModeActiveFunc>(input, PLUGIN_OPT_OFFSET_IS_MODE_ACTIVE);
+	if (!isActive || !isActive("loader.holds-keys")) return nullptr;
+	return PluginOptSlot<PluginIsKeyInputLiveFunc>(input, PLUGIN_OPT_OFFSET_IS_KEY_INPUT_LIVE);
+}
+
 // Wrappers for plugins that want the key mode calls without checking each accessor.
 // Each does nothing (false for the query) on a loader older than 85. The loader finds
 // the calling plugin from the return address, so each wrapper does a little work after
@@ -4983,6 +5040,27 @@ inline void PluginDeclareKeyUse(const IPluginInputEvents* input, const char* com
 inline void PluginDeclareMode(const IPluginInputEvents* input, const char* name, const char* label)
 {
 	if (PluginDeclareModeFunc f = PluginOptDeclareMode(input)) { f(name, label); PluginKeyModesAfterCall(); }
+}
+
+// Call after PluginDeclareMode, for a mode of yours that must keep every other plugin's keys
+// from being delivered while it is on. Does nothing on a loader without hold-back.
+inline void PluginDeclareFullTakeover(const IPluginInputEvents* input, const char* mode)
+{
+	if (PluginDeclareFullTakeoverFunc f = PluginOptDeclareFullTakeover(input)) { f(mode); PluginKeyModesAfterCall(); }
+}
+
+// combo is shared with the plugin named otherMod on purpose: neither holds the other's key
+// back. Declare it again after PluginClearDeclaredKeyUse. Does nothing on an older loader.
+inline void PluginDeclareSharedKey(const IPluginInputEvents* input, const char* combo, const char* otherMod)
+{
+	if (PluginDeclareSharedKeyFunc f = PluginOptDeclareSharedKey(input)) { f(combo, otherMod); PluginKeyModesAfterCall(); }
+}
+
+// True while IsKeyHeld can answer and key callbacks are dispatched. False on an older loader.
+inline bool PluginIsKeyInputLive(const IPluginInputEvents* input)
+{
+	const PluginIsKeyInputLiveFunc f = PluginOptIsKeyInputLive(input);
+	return f && f();
 }
 
 inline void PluginSetMode(const IPluginInputEvents* input, const char* name, bool on)
