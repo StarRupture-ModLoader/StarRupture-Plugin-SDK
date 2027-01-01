@@ -1501,7 +1501,22 @@ see this, so the tool reads the plugin's sources against the Game-SDK headers an
 | `offset` | pointer arithmetic with a hex constant; a large hex literal cast to a pointer, function pointer, pointer-sized integer, or wider than 32-bit integer; a hard address; or a named offset constant. Casts to integers of 32 bits or less and `FGuid` construction remain allowed. |
 | `params` | a local game parameters struct (`SDK::Params::Class_Function`) passed by address to `ProcessEvent`, `CallFunction` or a helper named like them, in a function that never checks the live size |
 
-A `params` finding means the game may pass more or fewer bytes than your compiled struct holds after an update. It is cleared by building the block from the live size (`SR_PARAMS_SIZE` with `PluginMap::ParamsBlockOf`), by `PluginMap::ParamsMatch` before the call, or by comparing the live `ParmsSize` (or a row's `resolvedSize`) with `sizeof` of that struct before the call. A `static_assert` on `sizeof` does not count: it checks the compiled struct against itself. Only structs named in the Game SDK's `*_parameters.hpp`, written with `Params::`, are checked, so your own structs are never reported.
+A `params` finding means the game may pass more or fewer bytes than your compiled struct holds after an update. It is cleared for that one local by any of these:
+
+- Building the block from the live size: `SR_PARAMS_SIZE` with `PluginMap::ParamsBlockOf`. `ParamsBlockOf` clears only the local it builds.
+- A real guard before the call. A guard is a comparison in the condition of an `if`, `while`, ternary or `&&`, and either the body of that `if` leaves the function or the loop pass (`return`, `continue`, `break`, `throw`, `goto`) or the `ProcessEvent` call sits inside the guarded body. The comparison is `PluginMap::ParamsMatch` for that struct's row, or the live `ParmsSize` (or a row's `resolvedSize`) against `sizeof` of that struct or against the row's own `.size`. A comparison that only logs, is stored in a `bool` and never read, or is the wrong way round does not count, and neither does a `static_assert` (it checks the compiled struct against itself).
+
+A guard clears only the local it names. Several locals passed to `ProcessEvent` each need their own. The scan for a local's guard starts at the block that declares it (a guard written earlier in that same block counts) and stops where that block ends, so two locals with the same name in sibling blocks do not share one guard. A guard outside a lambda does not cover a local declared inside it.
+
+The check reads text; it is not a compiler. It does not follow:
+
+- an alias of a `Params::` type (`using`, `typedef`, `auto` from a function result);
+- a guard inside a helper the function calls;
+- code inside a `#define` macro body;
+- a local that is a class member, a global or a `static`, or one created with `new Params::X`;
+- a pointer or reference to the local (`auto* p = &parms;`).
+
+Write the guard in the same function, next to the local. Only structs named in the Game SDK's `*_parameters.hpp`, written with `Params::`, are checked, so your own structs are never reported.
 
 `sizeof`, `stride` and `byvalue` of a struct pass when the plugin lists `SR_SIZE_CHECK(thatStruct)`,
 because the loader then checks the size on the running build. Engine classes (CoreUObject, Engine,
