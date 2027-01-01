@@ -27,6 +27,18 @@ const CHIMERA = [
   '\tclass UCrHealth* GetSelf() const;',
   '};',
   '',
+  'class UCrMixin : public UObject',
+  '{',
+  'public:',
+  member('int32', 'MixinRevision', 0x10),
+  '};',
+  '',
+  'class UCrMultiBase final : public UCrHealth, public ICrThingInterface, public UCrMixin, public MIPad::Pad<0x8, 0x360>',
+  '{',
+  'public:',
+  member('int32', 'MultiValue', 0x90),
+  '};',
+  '',
   'struct FCrItem final',
   '{',
   'public:',
@@ -1190,6 +1202,21 @@ test('a self-referential namespace alias does not recurse forever', () => {
 test('a class that lists interface bases after its first base is indexed', () => {
   const r = run({ 'a.cpp': 'int f(SDK::UEngineMultiBase* mesh) { return mesh->SocketList; }\n' });
   assert.deepEqual(r.findings, []);
+});
+
+test('a member read on a class with several bases is reported for every base', () => {
+  const r = run({ 'a.cpp': [
+    'int f(SDK::UCrMultiBase* a) { return a->MultiValue + a->CurrentHealth + a->MixinRevision; }',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.member ?? x.name).sort(), ['CurrentHealth', 'MixinRevision', 'MultiValue']);
+});
+
+test('a single-base class member read is still reported and a size check still passes', () => {
+  const r = run({ 'a.cpp': [
+    'int f(SDK::UCrHealth* a) { return a->CurrentHealth; }',
+    'inline auto Item_Size = SR_SIZE(FCrItem);',
+  ].join('\n') });
+  assert.equal(r.findings.length, 1);
 });
 
 test('template arguments of a specialization are not declared plugin types', () => {

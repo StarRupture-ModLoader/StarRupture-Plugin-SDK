@@ -217,7 +217,22 @@ const isNumber = (t) => t !== undefined && /^\d/.test(t);
 
 // ---- the Game-SDK index --------------------------------------------------
 
-const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*(?:public\s+)?(?:class\s+|struct\s+)?([\w:]+)(?:\s*,\s*(?:public\s+)?(?:class\s+|struct\s+)?[\w:]+)*)?\s*$/;
+const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*([^;{]+?))?\s*$/;
+// The names in a base list, in order: `public A, public IB, public MIPad::Pad<0x8, 0x360>` is A, IB, Pad.
+const baseNames = (list) => {
+  const names = [];
+  let depth = 0, cur = '';
+  for (const ch of `${list},`) {
+    if (ch === '<') depth++;
+    else if (ch === '>') depth--;
+    if (ch === ',' && depth === 0) {
+      const m = /([\w:]+)\s*(?:<.*>)?\s*$/.exec(cur);
+      if (m) names.push(m[1].replace(/^.*::/, ''));
+      cur = '';
+    } else cur += ch;
+  }
+  return names;
+};
 const MEMBER_LINE = /^\t(\S.*?)\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/;
 const MEMBER_NAME = /^\t\S.*?\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/gm;
 const METHOD_LINE = /^\t(?:static\s+|virtual\s+)*(\S.*?)\s+(\w+)\s*\(.*\)\s*(?:const\s*)?(?:;|override;|$)/;
@@ -245,7 +260,7 @@ export function loadSdkIndex(sdkDir) {
       const ln = raw.replace(/\r$/, '');
       if (!cur) {
         const h = TYPE_HEAD.exec(ln);
-        if (h) cur = { name: h[2], kind: h[1], base: h[3] ? h[3].replace(/^.*::/, '') : null, pkg, members: new Map(), methods: new Map() };
+        if (h) cur = { name: h[2], kind: h[1], bases: h[3] ? baseNames(h[3]) : [], pkg, members: new Map(), methods: new Map() };
         continue;
       }
       if (ln.startsWith('};')) {
@@ -395,12 +410,27 @@ class Context {
   }
   localType(key) { return key?.includes('::') ? this.localTypesQualified.get(key) ?? null : this.localTypes.get(key) ?? null; }
 
+  // `cls` and every class it derives from, the first base line first, each once.
+  ancestry(cls) {
+    const out = [];
+    const seen = new Set();
+    const stack = [cls];
+    while (stack.length && out.length < 256) {
+      const c = this.index.get(stack.pop());
+      if (!c || seen.has(c.name)) continue;
+      seen.add(c.name);
+      out.push(c);
+      for (let i = c.bases.length - 1; i >= 0; i--) stack.push(c.bases[i]);
+    }
+    return out;
+  }
+
   // The class that declares `member`, walking the bases.
   findMember(cls, member) {
     const key = cls + '\0' + member;
     if (this.memberCache.has(key)) return this.memberCache.get(key);
     let found = null;
-    for (let c = this.index.get(cls), guard = 0; c && guard < 64; c = c.base ? this.index.get(c.base) : null, guard++) {
+    for (const c of this.ancestry(cls)) {
       if (c.members.has(member)) { found = { owner: c.name, text: c.members.get(member), game: !this.isEnginePkg(c.pkg) }; break; }
     }
     this.memberCache.set(key, found);
@@ -408,7 +438,7 @@ class Context {
   }
 
   methodReturn(cls, name) {
-    for (let c = this.index.get(cls), guard = 0; c && guard < 64; c = c.base ? this.index.get(c.base) : null, guard++) {
+    for (const c of this.ancestry(cls)) {
       if (c.methods.has(name)) return typeFromText(c.methods.get(name));
     }
     return null;
