@@ -1299,7 +1299,7 @@ core miss.
 |---|---|
 | `id` | Unique within the plugin. Used in the log. |
 | `title` | What a player reads. Plain English, the thing they would notice missing: "Mining laser tuning", not `ADroneLaser hooks`. |
-| `keys` | At least one: the `hookName` of a Function, Global or Site request, or a field's `"Class::Member"`. A key listed by two features turns both off. Build it with `PluginMap::KeysOf(rows...)`. |
+| `keys` | May be empty (a feature that is always on). Otherwise the `hookName` of a Function, Global or Site request, or a field's `"Class::Member"`. A key listed by two features turns both off. Build it with `PluginMap::KeysOf(rows...)`. |
 | `configKeys` | The `"Section.Key"` config entries the feature drives (`"Section.*"` for a section). May be empty. |
 | `enabled` | Set true on declare, false on a miss. `PluginMap::Feature::On()` reads it. |
 

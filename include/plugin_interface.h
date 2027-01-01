@@ -1597,7 +1597,7 @@ struct PluginFeatureDesc
     uint32_t           structSize;      // sizeof(PluginFeatureDesc); use PLUGIN_FEATURE_DESC_INIT
     const char*        id;              // unique within the plugin, e.g. "mining-laser"
     const char*        title;           // what a player reads: "Mining laser tuning"
-    const char* const* keys;            // the keys the feature needs; at least one
+    const char* const* keys;            // the keys the feature needs; none is allowed (a feature that is always on)
     uint32_t           keyCount;
     const char* const* configKeys;      // "Section.Key" config entries the feature drives, or "Section.*"; may be null
     uint32_t           configKeyCount;
