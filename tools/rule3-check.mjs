@@ -106,21 +106,23 @@ const INTEGER_BITS = new Map([
 // its `#else` or `#endif`, and the `#else` body of `#ifndef PLUGIN_DEV_ROW_FALLBACK`.
 // Every other conditional is left as it is.
 const DEV_ROW_MACRO = 'PLUGIN_DEV_ROW_FALLBACK';
-export function blankDevRowFallback(src) {
+export function blankDevRowFallback(src, file = '') {
   const lines = src.split('\n');
-  const stack = []; // { dev: 'ifdef' | 'ifndef' | null, skipping }
+  const stack = []; // { dev: 'ifdef' | 'ifndef' | null, skipping, line }
   let skipDepth = 0;
+  let inComment = false;
   const devRe = new RegExp(`^\\s*#\\s*(?:(ifdef|ifndef)\\s+${DEV_ROW_MACRO}|if\\s+defined\\s*(?:\\(\\s*${DEV_ROW_MACRO}\\s*\\)|\\s${DEV_ROW_MACRO}))\\s*(?://.*|/\\*.*)?$`);
   for (let i = 0; i < lines.length; i++) {
-    const m = /^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b/.exec(lines[i]);
+    const text = lines[i].replace(/\r$/, '');
+    const m = inComment ? null : /^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b/.exec(text);
     let blank = skipDepth > 0;
     if (m) {
       const kind = m[1];
       if (kind === 'if' || kind === 'ifdef' || kind === 'ifndef') {
-        const dm = devRe.exec(lines[i]);
+        const dm = devRe.exec(text);
         const dev = dm ? (dm[1] ?? 'ifdef') : null;
         const skipping = dev === 'ifdef';
-        stack.push({ dev, skipping });
+        stack.push({ dev, skipping, line: i + 1 });
         if (skipping) { skipDepth++; blank = true; }
       } else if (kind === 'endif') {
         const f = stack.pop();
@@ -132,12 +134,23 @@ export function blankDevRowFallback(src) {
           const want = f.dev === 'ifndef';
           if (f.skipping !== want) { skipDepth += want ? 1 : -1; f.skipping = want; }
           blank = true;
-          if (want) blank = true;
         }
+      }
+    }
+    // Follow /* */ comments line by line on the original text; // and string literals end the scan of a line.
+    for (let j = 0; j < text.length; j++) {
+      if (inComment) { if (text[j] === '*' && text[j + 1] === '/') { inComment = false; j++; } }
+      else if (text[j] === '/' && text[j + 1] === '*') { inComment = true; j++; }
+      else if (text[j] === '/' && text[j + 1] === '/') break;
+      else if (text[j] === '"' || text[j] === "'") {
+        const q = text[j];
+        for (j++; j < text.length && text[j] !== q; j++) if (text[j] === '\\') j++;
       }
     }
     if (blank) lines[i] = lines[i].replace(/[^\r]/g, ' ');
   }
+  const open = stack.find((f) => f.skipping);
+  if (open) throw new Error(`${file}${file ? ':' : ''}${open.line}: the conditional on ${DEV_ROW_MACRO} opened here has no matching #endif, so the rest of the file would not be checked`);
   return lines.join('\n');
 }
 
@@ -1710,7 +1723,7 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   const sameFile = (a, b) => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
   const declFiles = listSources(decls.filter((d) => existsSync(d))).filter((f) => !files.some((g) => sameFile(f, g)));
   const codes = [...files, ...declFiles].map((f, i) => {
-    const code = stripNonCode(blankDevRowFallback(readFileSync(f, 'utf8')));
+    const code = stripNonCode(blankDevRowFallback(readFileSync(f, 'utf8'), f));
     return { file: f, code, tokens: prepareFile(code, operationStats), declOnly: i >= files.length };
   });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');

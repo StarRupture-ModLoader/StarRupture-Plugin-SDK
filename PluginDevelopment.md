@@ -1526,7 +1526,7 @@ are per site:
 `plugin` and `file` (a path suffix) narrow the entry, `kind` is one of the kinds above and `what`
 is a substring of the flagged text. A reviewer approves each new entry.
 
-**Values compiled in while rows are tested.** A value a plugin still compiles in while its rows are being tested may sit only inside `#ifdef PLUGIN_DEV_ROW_FALLBACK ... #endif`. That macro is defined only in dev builds, never in a Release or Strict build, and the check skips the excluded block as the compiler does (an `#else` branch is still scanned). No comment marker exists or is needed.
+**Values compiled in while rows are tested.** A value a plugin still compiles in while its rows are being tested may sit only inside `#ifdef PLUGIN_DEV_ROW_FALLBACK ... #endif`. That macro is defined only in dev builds, never in a Release or Strict build. The check skips that block as the compiler does (an `#else` branch and an `#ifndef` body are still scanned), so the code needs no allow entry and no reviewer approval. The check trusts the build: it neither defines nor verifies the macro, so a reviewer must confirm that Release and Strict builds never define it. A block with no matching `#endif` fails the check.
 
 **Fixing a finding.** Request the member by name and read it through the field:
 

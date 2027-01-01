@@ -1142,6 +1142,86 @@ test('blanking keeps every line and length', () => {
   assert.ok(out.includes('c'));
 });
 
+test('#elif ends an ifdef block and keeps an ifndef body skipped', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#elif OTHER',
+    devRead(),
+    '#endif',
+    '#ifndef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#elif OTHER',
+    devRead(),
+    '#endif',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5, 8]);
+});
+
+test('#if defined X without parentheses and spaced directives are recognised, CRLF with a trailing comment too', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#if defined PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#endif',
+    '#  ifdef   PLUGIN_DEV_ROW_FALLBACK  // dev only\r',
+    devRead(),
+    '  #  endif // dev\r',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK // dev\r',
+    devRead(),
+    '#endif\r',
+    devRead(),
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [11]);
+});
+
+test('a missing #endif fails the check and names the macro and line', () => {
+  assert.throws(() => run({ 'a.cpp': 'void f() {}\n#ifdef PLUGIN_DEV_ROW_FALLBACK\nint x;\n' }),
+    /a\.cpp:2: .*PLUGIN_DEV_ROW_FALLBACK.*no matching #endif/);
+});
+
+test('directives inside a block comment are ignored', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '/*',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    '*/',
+    devRead(),
+    '/* x',
+    '#endif',
+    '*/',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5]);
+});
+
+test('#else and #elif of a nested conditional inside a skipped block do not end the skip', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    '#ifdef A',
+    '#ifndef B',
+    devRead(),
+    '#elif C',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '#else',
+    devRead(),
+    '#endif',
+    '#else',
+    devRead(),
+    '#endif',
+    devRead(),
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [15, 17]);
+});
+
 test('PLUGIN_MAP_MIGRATED turns auto mode into enforcement', () => {
   const body = 'void f(SDK::UCrHealth* h) { h->CurrentHealth = 0; }\n';
   const notMigrated = run({ 'a.cpp': body }, { mode: 'auto' });
