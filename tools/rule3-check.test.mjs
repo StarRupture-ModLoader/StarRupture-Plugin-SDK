@@ -1211,7 +1211,7 @@ test('a member read on a class with several bases is reported for every base', (
   assert.deepEqual(r.findings.map((x) => x.member ?? x.name).sort(), ['CurrentHealth', 'MixinRevision', 'MultiValue']);
 });
 
-test('a single-base class member read is still reported and a size check still passes', () => {
+test('a member read on a single-base class is still reported', () => {
   const r = run({ 'a.cpp': [
     'int f(SDK::UCrHealth* a) { return a->CurrentHealth; }',
     'inline auto Item_Size = SR_SIZE(FCrItem);',
