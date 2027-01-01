@@ -1915,6 +1915,68 @@ static void OnTick(float dt)
 - Apart from that, other plugins' keybinds do not change the answer, and mouse buttons are the logical ones when the player has swapped them, as the callbacks see them.
 - Any thread may call it, and it allocates nothing. It reads the keyboard as Windows reports it, so a value can change between two calls in one tick.
 
+**Telling the loader which keys you read yourself (v85)** The Keys tab in the loader window lists the keys plugins register, but it cannot see a key you poll with `IsKeyHeld` or a mouse wheel combination you read in a wheel handler. Declare those so they show up there and are checked for clashes with other mods:
+
+```cpp
+if (auto declare = PluginOptDeclareKeyUse(hooks->Input))               // null before interface 85
+{
+    if (auto clear = PluginOptClearDeclaredKeyUse(hooks->Input)) clear();
+    declare("Alt+Wheel", "Zooms the minimap.", nullptr);   // call again after a setting changes the combo
+}
+```
+
+- `combo` is written like a `RegisterKeybindByName` name, and also takes `Wheel` and `Click` as a key: `"Alt+Wheel"`, `"Ctrl+Shift+Wheel"`, `"R"`, `"Ctrl+Click"`. `description` is a short sentence on what it does, in the words a player would use. Key names are the ones the registry spells (`Escape`, `SpaceBar`, `One`); a name it does not know, or modifiers with no key, are ignored.
+- The loader only lists the entry. It never calls anything for it, and the Keys tab shows no Rebind button for it. The third argument is the key mode (see below); pass `nullptr` for "always".
+- Declaring the same combination again replaces its description. `ClearDeclaredKeyUse()` removes everything your plugin declared, so call it before declaring again when a setting changes the combination.
+- Declarations go when the plugin unloads. A null, empty or very long text is ignored, and so is anything past 64 entries per plugin.
+- Call it from `PluginInit` or later, not as the very last statement of `PluginInit`: the compiler can turn a last call into a jump, and the loader then no longer knows which plugin made it and ignores it.
+- It needs `PLUGIN_OPTIONAL_INTERFACE 85` and `PLUGIN_EXPORT_HOST_INFO();`. A plugin that sets `PLUGIN_NEEDS_INTERFACE 85` calls `hooks->Input->DeclareKeyUse` and `ClearDeclaredKeyUse` directly.
+
+**Key modes (v85)** Some keys only work in one state of a mod: an editor, a playback, the full map. A key mode is a name for such a state. Tell the loader which mode each key works in and it knows when the key is in use. It then holds a key back from your plugin while the key's mode is off, so another mod can use the same key: your key callback and wheel handler are not called for it, and `IsKeyHeld` reads it as released. It also holds your keys back while a mode of another plugin takes them (a full takeover, see below).
+
+1. **Declare a mode** once, in `PluginInit` or later: `PluginDeclareMode(input, "editor", "Editor")`. A name is lowercase letters, digits, `_`, `-` and dots, 1 to 48 characters. A dot makes a child: `editor.selecting` is inside `editor`, and a mode that is on counts its parents as on. Two modes of one plugin under the same parent switch each other off.
+2. **Switch it** from the game thread whenever your own state changes: `PluginSetMode(input, "editor", true)`. A mode still on when the plugin unloads, reloads or is switched off is cleared.
+3. **Declare key uses with the mode**: `PluginDeclareKeyUse(input, combo, description, mode)`. One declaration is one combination in one mode, so a combination that does different things in two modes is declared twice. A null mode means always. The key that starts a mode belongs to the state around it (`world`), not to the mode it starts.
+
+```cpp
+// PluginA has an editor and a playback of its own.
+const IPluginInputEvents* input = hooks->Input;
+
+PluginDeclareMode(input, "editor",   "Editor");          // step 1, in PluginInit
+PluginDeclareMode(input, "playback", "Playback");
+
+PluginSetMode(input, "editor", g_editorOpen);            // step 2, when your own state changes
+
+PluginDeclareKeyUse(input, "F7",         "Opens the editor.",        "world");     // step 3
+PluginDeclareKeyUse(input, "Ctrl+Wheel", "Moves the editor camera.", "editor");
+PluginDeclareKeyUse(input, "Ctrl+Wheel", "Changes playback speed.",  "playback");
+```
+
+The loader sets these states itself, and any plugin can use them as a mode name:
+
+| Name | On while |
+|---|---|
+| `world` | the player is in a world |
+| `pause` | the pause menu is open |
+| `menu` | any game menu is open |
+| `menu.map`, `menu.inventory`, `menu.station` | the full map, the inventory or a station screen is open |
+| `build-menu` | the build menu is open |
+| `overlay` | the loader window is open |
+| `building` | any plugin that can tell says the player is building, or a child of it is on |
+| `drone` | any plugin that can tell says a drone is out, or a child of it is on |
+
+- `building` and `drone` are shared. Any plugin may switch them with `PluginSetMode` and may declare children of them, such as `building.drag`. Any other first name belongs to the plugin that declares it first, and another plugin's name is refused (the log says so once).
+- The loader reads the game's menus only while some plugin asks about one: a key declared under `menu`, a `menu.` name or `build-menu`, `PluginIsModeActive` on one, or a change callback for one. Until then those names read as off. `"*"` does not count as asking.
+- `PluginIsModeActive(input, name)` is true while the mode is on, parents counted, from any thread. `PluginRegisterOnModeChanged(input, name, callback, userData)` calls you on the game thread, once per tick, when the named mode (or `"*"`, every mode) changed, with the state it ended the tick in. A named mode that is already on when you register is reported once, on the next tick. `PluginUnregisterOnModeChanged` takes the same callback and `userData`.
+- On a loader older than interface 85 every one of these does nothing (`PluginIsModeActive` returns false). Keep your own checks of your own state. Needs `PLUGIN_OPTIONAL_INTERFACE 85` and `PLUGIN_EXPORT_HOST_INFO();`. With `PLUGIN_NEEDS_INTERFACE 85` call the functions on `hooks->Input` directly, and never as the last statement of a function.
+- **Report your modes off at start.** Call `PluginSetMode(input, "editor", false)` once in `PluginInit` for each mode you declared. A key is held back only once the loader knows its mode is off; a mode you never reported counts as unknown, and its keys are delivered.
+- **Full takeover.** `PluginDeclareFullTakeover(input, "editor")`, after `PluginDeclareMode` and from the plugin that owns the mode: while that mode is on, no other plugin's key is delivered to it, so PluginA's editor can use every key and the wheel. The loader's own keys always work. It lasts until the plugin unloads, and PluginA keeps its own keys, which follow only its own modes.
+- **Shared keys.** `PluginDeclareSharedKey(input, "F10", "PluginB")` says PluginA and the plugin named PluginB (its plugin name, any case) use F10 together on purpose, so neither holds the other's key back. One side declaring it is enough.
+- **Keep your own check.** The player can turn "Hold keys back" off in the loader's settings, and then every key is delivered as before. A loader older than 85 never holds a key back. So keep testing your own mode in your callbacks.
+- **Read held keys with `IsKeyHeld`.** A key held back from your plugin reads as released there, at once, the moment the mode takes it. Reading the keyboard another way (`GetAsyncKeyState`, raw input) is not held back. `IsKeyHeld` also turns true at once when a mode comes on while the key is already down, and false when a mode takes the key. A plugin that finds presses by comparing the held state with the last tick would see a new press when its own mode starts, or when another mod's takeover ends. Take the press from the physical key or from the key callback, and use `IsKeyHeld` only as permission.
+- **Know when key input works.** `PluginIsKeyInputLive(input)` is true while the loader can read keys, which is when the overlay host has found the game window. `IsKeyHeld` and key callbacks work only while `IsKeyInputLive` is true; a mod that polls keys itself keeps polling when it is false. On a loader older than 85 it returns false.
+- **After a rebind, declare again.** When the player rebinds a key on the Config tab or the Keys tab, the loader moves your registration to the new combination but not your declaration. Your `hooks->UI->RegisterOnConfigChanged` callback runs for the change. Take the new key from the callback's `newValue`: reading the setting inside the callback still gives the previous key. Then call `ClearDeclaredKeyUse` and declare your keys again.
+
 ---
 
 #### hooks->UI
@@ -3620,8 +3682,9 @@ The loader refuses a plugin only when its declared `interfaceVersion` is above t
 | v82     | no          | **Denied by the host.** `IPluginNetworkChannel::IsDeniedByHost`, appended after `GetHostRulesState`: whether the joined server has turned this plugin off as a whole. Reach it with `PluginOptHostDenied`. |
 | v83     | no          | **Sends that name their target plugin, and a hook flag (ModLoader 1.28.0 or newer).** `SendPacketToServerPlugin` and `SendPacketToClientPlugin`, appended to `IPluginNetworkChannel`; reach them with `PluginOptSendToServerPlugin` and `PluginOptSendToClientPlugin`. Also the `PluginInfo::mapFlags` bit `PLUGIN_HANDLES_HOST_DENY`: while a server has a plugin turned off as a whole, the loader skips its hooks unless it sets the bit. See [When a server turns your plugin off](#when-a-server-turns-your-plugin-off). |
 | v84     | no          | **Engine-built parameter blocks (ModLoader 1.29.0 or newer).** `IPluginHooks::ParamBlocks`, reached with `PluginOptParamBlocks`. See [Calling a UFunction with an engine-built block](#calling-a-ufunction-with-an-engine-built-block). |
+| v85     | no          | **Declared keys and key modes.** `IPluginInputEvents::DeclareKeyUse` and `ClearDeclaredKeyUse`, appended after `IsKeyHeld`: a plugin tells the loader about a key or mouse combination it reads itself, so the Keys tab lists it and flags clashes. `DeclareKeyUse` takes the key mode it works in; `DeclareMode`, `SetMode`, `IsModeActive`, `RegisterOnModeChanged` and `UnregisterOnModeChanged` follow, then `DeclareFullTakeover`, `DeclareSharedKey` and `IsKeyInputLive`: with them the loader holds a key back from a mod while the key's mode is off or another mod's mode takes it. Reach them with `PluginOptDeclareKeyUse`, `PluginOptClearDeclaredKeyUse`, the `PluginDeclareMode` family and `PluginOptDeclareFullTakeover`, `PluginOptDeclareSharedKey`, `PluginOptIsKeyInputLive`. See [hooks->Input](#hooks-input). |
 
-The current `PLUGIN_INTERFACE_VERSION_MIN` is **70** and `PLUGIN_INTERFACE_VERSION_MAX` is **84** (see `plugin_interface.h` for the authoritative value and full per-version changelog comments).
+The current `PLUGIN_INTERFACE_VERSION_MIN` is **70** and `PLUGIN_INTERFACE_VERSION_MAX` is **85** (see `plugin_interface.h` for the authoritative value and full per-version changelog comments).
 
 A plugin declares **`PLUGIN_DECLARED_INTERFACE`**, which is the level set by `PLUGIN_NEEDS_INTERFACE` in its project (75 when unset). The header hides every member above that level, so the compiler tells you when a member needs a newer ModLoader: ModLoader 1.24.0 or newer for 77 (image library), 1.25.0 for 78, 1.27.0 for 79; older loaders reject a plugin declaring more than their own maximum. A plugin that uses nothing above 75 loads on ModLoader 1.23.0 and later.
 
