@@ -1887,6 +1887,221 @@ function isGuarded(T, close, rows, local, callAt) {
   return false;
 }
 
+// ---- byte patterns handed to a scan helper with no version map key ---------
+
+// `pattern`: a byte pattern (an IDA-style hex string, `48 89 5C 24 ?? 57`, four bytes or more,
+// `?` or `??` for a wildcard) that reaches a raw scan helper. REPORT ONLY for now: the findings
+// are printed and counted on their own, never fail the check in any mode and never use the
+// allow-list. They will be enforced once plugin owners have moved their patterns to the version
+// map. What counts, as text (this reads the source, not a compiled program):
+//   - the pattern is a string literal (adjacent literals join), or a constant this plugin declares
+//     as one (`const char* kX = "..";`, `constexpr char kX[] = ".."`, `#define X ".."`, or an array
+//     of them), and
+//   - it is an argument of ResolveRequired, ResolveOptional, ResolveRequiredInModule,
+//     ResolveOptionalInModule, ResolveRequiredUnique, ResolveOptionalUnique,
+//     FindAllPatternsInMainModule or FindAllPatternsInModule, or it is assigned to the
+//     `.pattern` (or `->pattern`) of a PluginScanRequest, or it is the argument of a function
+//     of the plugin's own that passes that parameter on to one of these, in the same way.
+// "No version map key" means: the request does not name a map key. The helpers above never do.
+// A `.pattern` assignment has a key when its function also mentions PLUGIN_SCAN_FLAG_MAP_KEY
+// (a file-scope request: anywhere in the file). PluginMap::Function, FunctionAs, Global, Site and
+// Request always carry a key, so a pattern passed to them is that lookup's own fallback and is
+// not reported. Lines the dev-fallback macro blanks, and comments, are never read.
+// Limits: a pattern kept in a table row, a struct member or a call result is not followed.
+const BYTE_PATTERN_TOKEN = /^(?:[0-9A-Fa-f]{2}|\?{1,2})$/;
+const PATTERN_HELPERS = new Set(['ResolveRequired', 'ResolveOptional', 'ResolveRequiredInModule', 'ResolveOptionalInModule',
+  'ResolveRequiredUnique', 'ResolveOptionalUnique', 'FindAllPatternsInMainModule', 'FindAllPatternsInModule']);
+
+export function isBytePattern(s) {
+  const parts = s.trim().split(/\s+/);
+  return parts.length >= 4 && parts.every((p) => BYTE_PATTERN_TOKEN.test(p)) && parts.some((p) => p.length === 2 && p !== '??');
+}
+
+// Comments become spaces (newlines kept); strings stay; char literal contents become spaces.
+export function stripCommentsKeepStrings(src) {
+  let out = '';
+  const n = src.length;
+  for (let i = 0; i < n; ) {
+    const c = src[i], d = src[i + 1];
+    if (c === '/' && d === '/') { while (i < n && src[i] !== '\n') { out += ' '; i++; } }
+    else if (c === '/' && d === '*') {
+      const end = src.indexOf('*/', i + 2);
+      const stop = end < 0 ? n : end + 2;
+      for (; i < stop; i++) out += src[i] === '\n' ? '\n' : ' ';
+    } else if (c === '"') {
+      out += c; i++;
+      while (i < n && src[i] !== '"' && src[i] !== '\n') { if (src[i] === '\\') { out += src[i++]; } out += src[i++] ?? ''; }
+      if (i < n && src[i] === '"') { out += '"'; i++; }
+    } else if (c === "'" && !/[0-9a-fA-F]/.test(src[i - 1] ?? ' ')) {
+      out += c; i++;
+      while (i < n && src[i] !== "'" && src[i] !== '\n') { if (src[i] === '\\') { out += ' '; i++; } out += ' '; i++; }
+      if (i < n && src[i] === "'") { out += "'"; i++; }
+    } else { out += c; i++; }
+  }
+  return out;
+}
+
+const STRING_TOKEN = /^"/;
+const PATTERN_TOKEN = /"(?:[^"\\\n]|\\.)*"|0[xX][0-9a-fA-F']+[uUlL]*|\d[\w.']*|[A-Za-z_]\w*|->|::|\.\.\.|\+\+|--|[^\s]/g;
+
+export function tokenizeWithStrings(code) {
+  const text = [];
+  const line = [];
+  let ln = 1, last = 0, m;
+  PATTERN_TOKEN.lastIndex = 0;
+  while ((m = PATTERN_TOKEN.exec(code))) {
+    for (let k = last; k < m.index; k++) if (code.charCodeAt(k) === 10) ln++;
+    last = m.index;
+    text.push(m[0]);
+    line.push(ln);
+  }
+  const close = matchClose(text);
+  return { text, line, close };
+}
+
+// The string run starting at T[i] (adjacent literals join): its value and the index after it.
+function stringRun(T, i) {
+  let v = '', k = i;
+  while (k < T.length && STRING_TOKEN.test(T[k])) { v += T[k].slice(1, -1); k++; }
+  return k > i ? { value: v, end: k } : null;
+}
+
+// Constants that hold a byte pattern: name -> patterns. Collected over every file of the plugin.
+export function collectPatternConsts(tokens, consts) {
+  const { text: T, close } = tokens;
+  for (let i = 1; i < T.length; i++) {
+    if (STRING_TOKEN.test(T[i]) && STRING_TOKEN.test(T[i - 1])) continue;
+    const run = stringRun(T, i);
+    if (run && isBytePattern(run.value)) {
+      const p = i - 1;
+      let name = null;
+      if ((T[p] === '=' || T[p] === '{') && isIdent(T[p - 1])) name = T[p - 1];
+      else if (T[p] === '=' && T[p - 1] === ']' && close[p - 1] > 0) name = T[close[p - 1] - 1];
+      else if (isIdent(T[p]) && T[p - 1] === 'define' && T[p - 2] === '#') name = T[p];
+      if (name && isName(name)) consts.set(name, [run.value]);
+    }
+  }
+  for (let j = 1; j + 1 < T.length; j++) {
+    if (T[j] !== '=' || T[j + 1] !== '{' || T[j - 1] !== ']' || close[j - 1] < 1 || close[j + 1] < 0) continue;
+    const name = T[close[j - 1] - 1];
+    const values = [];
+    for (let k = j + 2; k < close[j + 1]; k++) {
+      const run = stringRun(T, k);
+      if (!run) continue;
+      if (isBytePattern(run.value)) values.push(run.value);
+      k = run.end - 1;
+    }
+    if (values.length && isName(name)) consts.set(name, values);
+  }
+  return consts;
+}
+
+function functionBodies(T, close) {
+  const bodies = [];
+  for (let i = 0; i < T.length; i++) {
+    if (T[i] !== '{' || close[i] < 0) continue;
+    if (opensFunctionBody(T, close, i)) { bodies.push([i, close[i]]); i = close[i]; }
+  }
+  return bodies;
+}
+
+// The function whose body opens at `s`: its name and parameter names, by position.
+function functionHeader(T, close, s) {
+  let j = s - 1;
+  while (j > 0 && j > s - 12 && T[j] !== ')') j--;
+  if (T[j] !== ')' || close[j] < 1) return null;
+  const open = close[j];
+  const params = [];
+  let cur = [];
+  for (let k = open + 1; k < j; k++) {
+    if ((T[k] === '(' || T[k] === '[' || T[k] === '{') && close[k] > k) { cur.push(T[k]); k = close[k] - 1; continue; }
+    if (T[k] === ',') { params.push(cur); cur = []; } else cur.push(T[k]);
+  }
+  if (cur.length) params.push(cur);
+  const names = params.map((p) => {
+    const eq = p.indexOf('=');
+    const head = eq < 0 ? p : p.slice(0, eq);
+    return isName(head.at(-1)) ? head.at(-1) : null;
+  });
+  return { name: T[open - 1], names };
+}
+
+function splitArgs(T, close, open) {
+  const args = [];
+  let a = open + 1;
+  for (let k = open + 1; k < close[open]; k++) {
+    if ((T[k] === '(' || T[k] === '[' || T[k] === '{') && close[k] > k) { k = close[k]; continue; }
+    if (T[k] === ',') { args.push([a, k]); a = k + 1; }
+  }
+  if (a < close[open]) args.push([a, close[open]]);
+  return args;
+}
+
+// One argument or right-hand side [a, b): a pattern, a parameter name, or nothing.
+function classifyPatternArg(T, consts, a, b, paramNames) {
+  const run = a < b ? stringRun(T, a) : null;
+  if (run && run.end === b) return isBytePattern(run.value) ? { pattern: run.value } : null;
+  let lo = a, hi = b;
+  if (T[lo] === '&') lo++;
+  if (T[hi - 1] === ')' && T[hi - 2] === '(' && (T[hi - 3] === 'c_str' || T[hi - 3] === 'data') && T[hi - 4] === '.') hi -= 4;
+  if (T[hi - 1] === ']' && T[hi - 2] === '0' && T[hi - 3] === '[') hi -= 3;
+  if (hi <= lo || !isName(T[hi - 1])) return null;
+  for (let k = lo; k < hi - 1; k += 2) if (!isName(T[k]) || T[k + 1] !== '::') return null;
+  if (T[hi - 2] !== undefined && hi - 1 > lo && T[hi - 2] !== '::') return null;
+  const name = T[hi - 1];
+  if (hi - 1 === lo && paramNames?.includes(name)) return { param: name };
+  const values = consts.get(name);
+  return values ? { pattern: values[0] } : null;
+}
+
+function previewPattern(p) {
+  const parts = p.trim().split(/\s+/);
+  return parts.slice(0, 6).join(' ') + (parts.length > 6 ? ' ...' : '');
+}
+
+// Findings for one file. `wrappers` maps a plugin function's name to the positions of its
+// parameters that reach a scan helper; the first call (register = true) only fills it.
+export function findPatternUses(tokens, file, consts, wrappers, register = false) {
+  const { text: T, line: L, close } = tokens;
+  const bodies = functionBodies(T, close);
+  const findings = [];
+  const bodyOf = (i) => bodies.find(([s, e]) => i > s && i < e) ?? null;
+  const mapKeyIn = (range) => {
+    const [s, e] = range ?? [0, T.length - 1];
+    for (let k = s; k <= e; k++) if (T[k] === 'PLUGIN_SCAN_FLAG_MAP_KEY') return true;
+    return false;
+  };
+  const sink = (at, a, b) => {
+    const body = bodyOf(at);
+    const header = body ? functionHeader(T, close, body[0]) : null;
+    const c = classifyPatternArg(T, consts, a, b, header?.names.filter(Boolean));
+    if (!c) return;
+    if (c.param) {
+      if (header && register) {
+        const set = wrappers.get(header.name) ?? new Set();
+        set.add(header.names.indexOf(c.param));
+        wrappers.set(header.name, set);
+      }
+      return;
+    }
+    if (!register) findings.push({ file, line: L[at], kind: 'pattern', what: previewPattern(c.pattern) });
+  };
+  for (let i = 1; i < T.length; i++) {
+    const t = T[i];
+    if (PATTERN_HELPERS.has(t) && T[i + 1] === '(' && close[i + 1] > 0 && T[close[i + 1] + 1] !== '{') {
+      for (const [a, b] of splitArgs(T, close, i + 1)) sink(a, a, b);
+    } else if (t === 'pattern' && (T[i - 1] === '.' || T[i - 1] === '->') && T[i + 1] === '=' && T[i + 2] !== '=') {
+      let e = i + 2;
+      while (e < T.length && T[e] !== ';' && T[e] !== ',' && T[e] !== '}') e = (T[e] === '(' || T[e] === '[' || T[e] === '{') && close[e] > e ? close[e] + 1 : e + 1;
+      if (!mapKeyIn(bodyOf(i))) sink(i, i + 2, e);
+    } else if (wrappers.has(t) && T[i + 1] === '(' && close[i + 1] > 0 && T[close[i + 1] + 1] !== '{' && !register) {
+      const args = splitArgs(T, close, i + 1);
+      for (const idx of wrappers.get(t)) if (args[idx]) sink(args[idx][0], args[idx][0], args[idx][1]);
+    }
+  }
+  return findings;
+}
+
 // ---- driver --------------------------------------------------------------
 
 export function listSources(dirs) {
@@ -1945,8 +2160,9 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   const sameFile = (a, b) => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
   const declFiles = listSources(decls.filter((d) => existsSync(d))).filter((f) => !files.some((g) => sameFile(f, g)));
   const codes = [...files, ...declFiles].map((f, i) => {
-    const code = stripNonCode(blankDevRowFallback(readFileSync(f, 'utf8'), f));
-    return { file: f, code, tokens: prepareFile(code, operationStats), declOnly: i >= files.length };
+    const blanked = blankDevRowFallback(readFileSync(f, 'utf8'), f);
+    const code = stripNonCode(blanked);
+    return { file: f, code, tokens: prepareFile(code, operationStats), ptokens: tokenizeWithStrings(stripCommentsKeepStrings(blanked)), declOnly: i >= files.length };
   });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');
   const scan = (c, collect, registerTypes) => {
@@ -1974,17 +2190,22 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   let unresolved = 0;
   const paramsRows = new Map();
   for (const c of codes) collectParamsRows(c.tokens, paramsRows);
+  const patternConsts = new Map(), patternWrappers = new Map();
+  for (const c of codes) collectPatternConsts(c.ptokens, patternConsts);
+  for (const c of codes) findPatternUses(c.ptokens, '', patternConsts, patternWrappers, true);
+  const patterns = [];
   for (const c of codes) {
     if (c.declOnly) continue;
     const r = scan(c, false);
     all.push(...r.findings, ...findParamsCalls(c.tokens, rel(c.file), idx.paramsStructs, paramsRows));
     unresolved += r.unresolved;
+    patterns.push(...findPatternUses(c.ptokens, rel(c.file), patternConsts, patternWrappers));
   }
   const covered = all.filter((f) => ['sizeof', 'stride', 'byvalue'].includes(f.kind) && ctx.sizeChecked.has(f.struct));
   const flagged = all.filter((f) => !covered.includes(f));
   const { kept, allowed, stale } = applyAllow(flagged, allow, plugin);
   const enforced = mode === 'enforce' || (mode === 'auto' && migrated);
-  return { plugin, mode, migrated, enforced, findings: kept, allowed, sizeChecked: covered.length, stale, unresolved, files: files.length };
+  return { plugin, mode, migrated, enforced, findings: kept, patterns, allowed, sizeChecked: covered.length, stale, unresolved, files: files.length };
 }
 
 const MESSAGES = {
@@ -1995,6 +2216,7 @@ const MESSAGES = {
   byvalue: (f) => `${f.what}: a game struct held by value uses its compiled layout; list SR_SIZE_CHECK(${f.struct}) or hold a pointer`,
   overlay: (f) => `${f.what}: the plugin's own ${f.struct} laid over memory has a compiled layout; request the member by name from the loader instead`,
   offset: (f) => `compiled offset or address (${f.what}): resolve it by name through the loader`,
+  pattern: (f) => `byte pattern "${f.what}" goes to a scan helper with no version map key: look the target up by name (PluginMap::Function, Site or a declared feature) and keep the pattern only as that lookup's fallback. Report only for now`,
   params: (f) => `${f.what} is passed to ProcessEvent with its compiled size and nothing checks the live ParmsSize: use SR_PARAMS_SIZE with PluginMap::ParamsBlockOf, or compare the live size with sizeof(SDK::Params::${f.struct}) first`,
 };
 
@@ -2033,12 +2255,13 @@ export function main(argv) {
   const base = o.source.length === 1 ? o.source[0].replace(/[\\/]+$/, '') + sep : '';
   const sev = r.enforced ? 'error' : 'warning';
   for (const f of r.findings) process.stdout.write(formatFinding(f, sev, base) + '\n');
+  for (const f of r.patterns) process.stdout.write(formatFinding(f, 'warning', base) + '\n');
   for (const e of r.stale) process.stdout.write(`rule3-check: warning: the exception for ${e.plugin} ${e.file ?? ''} ${e.what ?? ''} matched nothing; remove it\n`);
   const counts = {};
   for (const f of r.findings) counts[f.kind] = (counts[f.kind] ?? 0) + 1;
-  process.stdout.write(`rule3-check: ${r.plugin}: ${r.findings.length} finding(s) ${JSON.stringify(counts)}, ${r.allowed.length} allowed, ${r.sizeChecked} size-checked, ${r.unresolved} untyped receiver(s); ${r.files} files; ` +
+  process.stdout.write(`rule3-check: ${r.plugin}: ${r.findings.length} finding(s) ${JSON.stringify(counts)}, ${r.allowed.length} allowed, ${r.sizeChecked} size-checked, ${r.unresolved} untyped receiver(s); ${r.files} files; ${r.patterns.length} pattern(s) (report only); ` +
     `${r.enforced ? 'ENFORCED' : `report only (${r.mode === 'auto' ? 'the plugin does not set PLUGIN_MAP_MIGRATED' : 'report mode'})`}\n`);
-  if (o.json) writeFileSync(o.json, JSON.stringify({ ...r, counts, status: r.findings.length === 0 ? 'clean' : r.enforced ? 'fail' : 'findings' }, null, 2) + '\n');
+  if (o.json) writeFileSync(o.json, JSON.stringify({ ...r, counts, patternCount: r.patterns.length, status: r.findings.length === 0 ? 'clean' : r.enforced ? 'fail' : 'findings' }, null, 2) + '\n');
   return r.enforced && r.findings.length ? EXIT_VIOLATION : EXIT_OK;
 }
 
