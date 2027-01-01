@@ -455,7 +455,7 @@ LOG_ERROR("Fatal condition encountered");
 Macro definitions in `plugin_helpers.h`:
 
 ```cpp
-#define LOG_INFO(fmt, ...) if (auto s = GetSelf()) s->logger->Info(s, fmt, ##__VA_ARGS__)
+#define LOG_INFO(fmt, ...) do { if (auto s = GetSelf()) s->logger->Info(s, fmt, ##__VA_ARGS__); } while (0)
 ```
 
 ---
