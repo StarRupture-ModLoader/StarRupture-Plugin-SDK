@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { check, main, listSources, applyAllow, stripNonCode, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
+import { check, main, listSources, applyAllow, stripNonCode, blankDevRowFallback, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
 
 const member = (type, name, off) => `\t${type.padEnd(45)} ${name};`.padEnd(70) + ` // 0x${off.toString(16).padStart(4, '0')}(0x0008)(ZeroConstructor)`;
 
@@ -1075,6 +1075,71 @@ test('comments and strings are not scanned', () => {
   ].join('\n') });
   assert.deepEqual(r.findings, []);
   assert.equal(stripNonCode('a // b\nc').includes('b'), false);
+});
+
+const devRead = (ind = '') => `${ind}float x = h->CurrentHealth;`;
+
+test('a read inside PLUGIN_DEV_ROW_FALLBACK is skipped, a read outside is flagged', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#endif',
+    '  float y = h->Revision;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5]);
+  const d = run({ 'a.cpp': 'void f(SDK::UCrHealth* h) {\n#if defined(PLUGIN_DEV_ROW_FALLBACK)\n' + devRead() + '\n#endif\n}\n' });
+  assert.deepEqual(d.findings, []);
+});
+
+test('the #else body of PLUGIN_DEV_ROW_FALLBACK is scanned, the #ifndef body too', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '#ifndef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5, 8]);
+});
+
+test('other conditionals are untouched and nesting inside a skipped block balances', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    '#if 1',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '#ifdef OTHER',
+    devRead(),
+    '#endif',
+    '#endif',
+    '#ifdef OTHER',
+    devRead(),
+    '#endif',
+    devRead(),
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [13, 15]);
+});
+
+test('blanking keeps every line and length', () => {
+  const src = 'a\r\n#ifdef PLUGIN_DEV_ROW_FALLBACK\r\nb\r\n#endif\r\nc\n';
+  const out = blankDevRowFallback(src);
+  assert.equal(out.split('\n').length, src.split('\n').length);
+  assert.equal(out.length, src.length);
+  assert.equal(out.includes('b'), false);
+  assert.ok(out.includes('c'));
 });
 
 test('PLUGIN_MAP_MIGRATED turns auto mode into enforcement', () => {

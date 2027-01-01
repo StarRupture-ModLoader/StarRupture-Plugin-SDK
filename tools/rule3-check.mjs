@@ -100,6 +100,47 @@ const INTEGER_BITS = new Map([
 
 // ---- source text ---------------------------------------------------------
 
+// Dev builds define PLUGIN_DEV_ROW_FALLBACK; Release and Strict builds never do. Lines the
+// compiler leaves out of a Release build are blanked (newlines kept, so line numbers hold):
+// the body of `#ifdef PLUGIN_DEV_ROW_FALLBACK` or `#if defined(PLUGIN_DEV_ROW_FALLBACK)` up to
+// its `#else` or `#endif`, and the `#else` body of `#ifndef PLUGIN_DEV_ROW_FALLBACK`.
+// Every other conditional is left as it is.
+const DEV_ROW_MACRO = 'PLUGIN_DEV_ROW_FALLBACK';
+export function blankDevRowFallback(src) {
+  const lines = src.split('\n');
+  const stack = []; // { dev: 'ifdef' | 'ifndef' | null, skipping }
+  let skipDepth = 0;
+  const devRe = new RegExp(`^\\s*#\\s*(?:(ifdef|ifndef)\\s+${DEV_ROW_MACRO}|if\\s+defined\\s*(?:\\(\\s*${DEV_ROW_MACRO}\\s*\\)|\\s${DEV_ROW_MACRO}))\\s*(?://.*|/\\*.*)?$`);
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b/.exec(lines[i]);
+    let blank = skipDepth > 0;
+    if (m) {
+      const kind = m[1];
+      if (kind === 'if' || kind === 'ifdef' || kind === 'ifndef') {
+        const dm = devRe.exec(lines[i]);
+        const dev = dm ? (dm[1] ?? 'ifdef') : null;
+        const skipping = dev === 'ifdef';
+        stack.push({ dev, skipping });
+        if (skipping) { skipDepth++; blank = true; }
+      } else if (kind === 'endif') {
+        const f = stack.pop();
+        if (f?.skipping) { skipDepth--; blank = true; }
+        else if (skipDepth > 0) blank = true;
+      } else if (stack.length) {
+        const f = stack[stack.length - 1];
+        if (f.dev) {
+          const want = f.dev === 'ifndef';
+          if (f.skipping !== want) { skipDepth += want ? 1 : -1; f.skipping = want; }
+          blank = true;
+          if (want) blank = true;
+        }
+      }
+    }
+    if (blank) lines[i] = lines[i].replace(/[^\r]/g, ' ');
+  }
+  return lines.join('\n');
+}
+
 // Comments, string and char literals, and preprocessor lines become spaces
 // (newlines kept, so lines and offsets still match).
 export function stripNonCode(src) {
@@ -1669,7 +1710,7 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   const sameFile = (a, b) => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
   const declFiles = listSources(decls.filter((d) => existsSync(d))).filter((f) => !files.some((g) => sameFile(f, g)));
   const codes = [...files, ...declFiles].map((f, i) => {
-    const code = stripNonCode(readFileSync(f, 'utf8'));
+    const code = stripNonCode(blankDevRowFallback(readFileSync(f, 'utf8')));
     return { file: f, code, tokens: prepareFile(code, operationStats), declOnly: i >= files.length };
   });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');
