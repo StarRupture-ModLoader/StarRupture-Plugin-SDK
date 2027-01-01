@@ -1802,3 +1802,63 @@ test('params: enforce fails, report passes, auto follows PLUGIN_MAP_MIGRATED', (
     assert.equal(main([...base, '--mode', 'report']), EXIT_OK);
   } finally { f.done(); }
 });
+
+const PAT = '48 89 5C 24 ?? 57 48 83 EC 20';
+const patternsOf = (r) => r.patterns.map((x) => [x.kind, x.line, x.what]);
+
+test('pattern: a bare byte pattern handed to a scan helper is reported, not a finding', () => {
+  const r = run({ 'a.cpp': `void f() {\n  auto a = ResolveRequired("${PAT}");\n}\n` });
+  assert.deepEqual(patternsOf(r), [['pattern', 2, '48 89 5C 24 ?? 57 ...']]);
+  assert.deepEqual(r.findings, []);
+});
+
+test('pattern: a constant and a wrapper function are followed', () => {
+  const r = run({ 'a.cpp': `static const char* kPat = "${PAT}";\nvoid* Find(const char* p) { return ResolveOptional(p); }\nvoid f() { Find(kPat); }\n` });
+  assert.deepEqual(r.patterns.map((x) => x.line), [3]);
+});
+
+test('pattern: a .pattern assignment is reported unless the request names a map key', () => {
+  const bare = run({ 'a.cpp': `void f() {\n  PluginScanRequest req{};\n  req.pattern = "${PAT}";\n}\n` });
+  assert.equal(bare.patterns.length, 1);
+  const keyed = run({ 'a.cpp': `void f() {\n  PluginScanRequest req{};\n  req.flags = PLUGIN_SCAN_FLAG_MAP_KEY;\n  req.pattern = "${PAT}";\n}\n` });
+  assert.equal(keyed.patterns.length, 0);
+});
+
+test('pattern: a version map lookup carrying the pattern as its fallback is not reported', () => {
+  const r = run({ 'a.cpp': `void f() {\n  PluginMap::Function(info, "Key.Name", "${PAT}");\n}\n` });
+  assert.equal(r.patterns.length, 0);
+});
+
+test('pattern: the dev row fallback block, comments and non-pattern strings are skipped', () => {
+  const r = run({ 'a.cpp': [
+    'void f() {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    `  ResolveRequired("${PAT}");`,
+    '#endif',
+    `  // ResolveRequired("${PAT}");`,
+    '  ResolveRequired("3F2504E0-4F89-11D3-9A0C-0305E82C3301");',
+    '  ResolveRequired("1.23.2");',
+    '}',
+  ].join('\n') });
+  assert.equal(r.patterns.length, 0);
+});
+
+test('pattern: never changes findings or the exit code, and the JSON carries its count', () => {
+  const body = `void f() {\n  ResolveRequired("${PAT}");\n}\n`;
+  const r = run({ 'a.cpp': body }, { mode: 'enforce' });
+  assert.equal(r.enforced, true);
+  assert.equal(r.patterns.length, 1);
+  assert.deepEqual(r.findings, []);
+  const f = fixture({ 'a.cpp': body });
+  const out = join(f.root, 'out.json');
+  const write = process.stdout.write.bind(process.stdout);
+  let text = '';
+  process.stdout.write = (s) => { text += s; return true; };
+  try {
+    const base = ['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--allow', f.allowFile, '--json', out];
+    assert.equal(main([...base, '--mode', 'enforce']), EXIT_OK);
+    assert.equal(main([...base, '--mode', 'report']), EXIT_OK);
+    assert.equal(JSON.parse(readFileSync(out, 'utf8')).patternCount, 1);
+  } finally { process.stdout.write = write; f.done(); }
+  assert.match(text, /1 pattern\(s\) \(report only\)/);
+});

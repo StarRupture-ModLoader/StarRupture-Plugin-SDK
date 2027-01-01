@@ -1500,6 +1500,11 @@ see this, so the tool reads the plugin's sources against the Game-SDK headers an
 | `overlay` | memory cast to a struct the plugin declares itself |
 | `offset` | pointer arithmetic with a hex constant; a large hex literal cast to a pointer, function pointer, pointer-sized integer, or wider than 32-bit integer; a hard address; or a named offset constant. Casts to integers of 32 bits or less and `FGuid` construction remain allowed. |
 | `params` | a local game parameters struct (`SDK::Params::Class_Function`) passed by address to `ProcessEvent`, `CallFunction` or a helper named like them, in a function that never checks the live size |
+| `pattern` | a byte pattern (`48 89 5C 24 ?? 57`) handed to a raw scan helper, with no version map key. Report only, see below |
+
+A `pattern` line is a report for now. It never fails the check in any mode and needs no allow entry; the summary shows its count on its own. It lists a hex pattern of four bytes or more, written as a string (or a constant of yours that holds one), that you pass to `ResolveRequired`, `ResolveOptional`, their `InModule` and `Unique` forms, `FindAllPatternsInMainModule`, `FindAllPatternsInModule`, or assign to the `.pattern` of a `PluginScanRequest` that does not set `PLUGIN_SCAN_FLAG_MAP_KEY`. A function of yours that passes its parameter on to one of these counts too.
+
+"No key" means the lookup names no version map entry. A pattern given to `PluginMap::Function`, `Global`, `Site` or `Request` is that lookup's own fallback and is not listed, and neither is code inside `#ifdef PLUGIN_DEV_ROW_FALLBACK`. Move a listed pattern to the version map; the check will enforce this later.
 
 A `params` finding means the game may pass more or fewer bytes than your compiled struct holds after an update. It is cleared for that one local by any of these:
 
