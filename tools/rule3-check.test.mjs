@@ -1654,13 +1654,82 @@ test('params: comparing the live size with sizeof before the call is a guard', (
   assert.equal(paramsOf(noCompare).length, 1);
 });
 
-test('params: ParamsMatch before the call and ParamsBlockOf in the function are guards', () => {
-  const match = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'if (!PluginMap::ParamsMatch(g_heal, { &g_amount })) return;', 'obj->ProcessEvent(fn, &parms);']) });
+const ROWS = ['PluginFieldSpec g_heal = SR_PARAMS_SIZE(CrHealth, Heal);', 'PluginFieldSpec g_query = SR_PARAMS_SIZE(CrHealth, Query);'];
+const withRows = (lines) => [...ROWS, callBody(lines)].join('\n');
+
+test('params: ParamsMatch of the local\'s own row before the call is a guard, ParamsBlockOf is not', () => {
+  const match = run({ 'a.cpp': withRows(['SDK::Params::CrHealth_Heal parms{};', 'if (!PluginMap::ParamsMatch(g_heal, { &g_amount })) return;', 'obj->ProcessEvent(fn, &parms);']) });
   assert.deepEqual(paramsOf(match), []);
-  const block = run({ 'a.cpp': callBody(['PluginMap::ParamsBlock block = PluginMap::ParamsBlockOf(g_heal, { &g_amount });', 'if (!block) return;', 'SDK::Params::CrHealth_Heal parms{};', 'PluginMap::Call(obj, fn, block);', 'obj->ProcessEvent(fn, &parms);']) });
-  assert.deepEqual(paramsOf(block), []);
-  const late = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'obj->ProcessEvent(fn, &parms);', 'if (!PluginMap::ParamsMatch(g_heal, { &g_amount })) return;']) });
+  const other = run({ 'a.cpp': withRows(['SDK::Params::CrHealth_Heal parms{};', 'if (!PluginMap::ParamsMatch(g_query, { &g_amount })) return;', 'obj->ProcessEvent(fn, &parms);']) });
+  assert.equal(paramsOf(other).length, 1, 'a row of another struct clears nothing');
+  const block = run({ 'a.cpp': withRows(['PluginMap::ParamsBlock block = PluginMap::ParamsBlockOf(g_heal, { &g_amount });', 'if (!block) return;', 'SDK::Params::CrHealth_Heal parms{};', 'PluginMap::Call(obj, fn, block);', 'obj->ProcessEvent(fn, &parms);']) });
+  assert.equal(paramsOf(block).length, 1, 'a block built for another call does not guard a local passed straight on');
+  const late = run({ 'a.cpp': withRows(['SDK::Params::CrHealth_Heal parms{};', 'obj->ProcessEvent(fn, &parms);', 'if (!PluginMap::ParamsMatch(g_heal, { &g_amount })) return;']) });
   assert.equal(paramsOf(late).length, 1);
+  const routedOnly = run({ 'a.cpp': withRows(['PluginMap::ParamsBlock block = PluginMap::ParamsBlockOf(g_heal, { &g_amount });', 'if (!block) return;', 'PluginMap::Call(obj, fn, block);']) });
+  assert.deepEqual(paramsOf(routedOnly), []);
+});
+
+test('params: a guard must be a condition that leaves or holds the call', () => {
+  const guarded = (lines) => paramsOf(run({ 'a.cpp': withRows(['SDK::Params::CrHealth_Heal parms{};', ...lines]) }));
+  assert.equal(guarded(['if (fn->ParmsSize != sizeof(parms)) LOG_WARN("size");', 'obj->ProcessEvent(fn, &parms);']).length, 1, 'warning only');
+  assert.equal(guarded(['if (fn->ParmsSize == sizeof(parms)) return;', 'obj->ProcessEvent(fn, &parms);']).length, 1, 'wrong direction, exit');
+  assert.equal(guarded(['if (fn->ParmsSize != sizeof(parms)) { obj->ProcessEvent(fn, &parms); }']).length, 1, 'wrong direction, body');
+  assert.equal(guarded(['bool ok = fn->ParmsSize == sizeof(parms);', 'obj->ProcessEvent(fn, &parms);']).length, 1, 'never read');
+  assert.equal(guarded(['PluginMap::ParamsMatch(g_heal, { &g_amount });', 'obj->ProcessEvent(fn, &parms);']).length, 1, 'result ignored');
+  assert.equal(guarded(['if (early) { if (fn->ParmsSize != sizeof(parms)) return; }', 'obj->ProcessEvent(fn, &parms);']).length, 1, 'guard in a closed branch');
+  assert.equal(guarded(['if (fn->ParmsSize != sizeof(parms)) { Warn(); } else { }', 'obj->ProcessEvent(fn, &parms);']).length, 1, 'nothing leaves');
+  assert.deepEqual(guarded(['if (fn->ParmsSize == sizeof(parms)) { obj->ProcessEvent(fn, &parms); }']), [], 'call in the guarded body');
+  assert.deepEqual(guarded(['if (fn->ParmsSize == sizeof(parms)) obj->ProcessEvent(fn, &parms);']), [], 'unbraced body');
+  assert.deepEqual(guarded(['if (ready) { if (fn->ParmsSize != sizeof(parms)) return; obj->ProcessEvent(fn, &parms); }']), [], 'guard and call share a block');
+  assert.deepEqual(guarded(['fn->ParmsSize == sizeof(parms) && obj->ProcessEvent(fn, &parms);']), [], 'and chain');
+  assert.deepEqual(guarded(['if (PluginMap::ParamsMatch(g_heal, { &g_amount })) { obj->ProcessEvent(fn, &parms); }']), [], 'ParamsMatch body');
+  assert.deepEqual(guarded(['for (int i = 0; i < 2; ++i) {', 'if (fn->ParmsSize != sizeof(parms)) continue;', 'obj->ProcessEvent(fn, &parms);', '}']), []);
+});
+
+test('params: a guard on the row\'s own size counts', () => {
+  const fn = (guard) => paramsOf(run({ 'a.cpp': withRows(['SDK::Params::CrHealth_Heal parms{};', guard, 'obj->ProcessEvent(fn, &parms);']) }));
+  assert.deepEqual(fn('if (g_heal.resolvedSize != g_heal.size) return;'), []);
+  assert.equal(fn('if (g_heal.resolvedSize != g_query.size) return;').length, 1, 'two different rows');
+  assert.equal(fn('if (g_query.resolvedSize != g_query.size) return;').length, 1, 'a row of another struct');
+  assert.equal(fn('if (g_heal.resolvedSize != 4) return;').length, 1, 'no sizeof and no row size');
+});
+
+test('params: a guard clears only its own local', () => {
+  const r = run({ 'a.cpp': withRows([
+    'SDK::Params::CrHealth_Heal a{};', 'SDK::Params::CrHealth_Query b{};',
+    'if (fn->ParmsSize != sizeof(a)) return;',
+    'obj->ProcessEvent(fn, &a);', 'obj->ProcessEvent(fn, &b);']) });
+  assert.deepEqual(paramsOf(r).map((x) => x.what), ['Params::CrHealth_Query b']);
+});
+
+test('params: sibling blocks with the same local name each need a guard', () => {
+  const r = run({ 'a.cpp': withRows([
+    'if (x) {', 'SDK::Params::CrHealth_Heal parms{};', 'if (fn->ParmsSize != sizeof(parms)) return;', 'obj->ProcessEvent(fn, &parms);', '}',
+    'else {', 'SDK::Params::CrHealth_Heal parms{};', 'obj->ProcessEvent(fn, &parms);', '}']) });
+  assert.deepEqual(paramsOf(r).map((x) => x.line), [11]);
+  const scoped = run({ 'a.cpp': withRows(['{', 'SDK::Params::CrHealth_Heal parms{};', '}', 'obj->ProcessEvent(fn, &parms);']) });
+  assert.deepEqual(paramsOf(scoped), [], 'a call after the local\'s block is another name');
+});
+
+test('params: other declaration shapes are found', () => {
+  const shape = (decl, use = '&parms') => paramsOf(run({ 'a.cpp': callBody([decl, `obj->ProcessEvent(fn, ${use});`]) }));
+  assert.equal(shape('auto parms = SDK::Params::CrHealth_Heal{};').length, 1);
+  assert.equal(shape('const auto parms = Params::CrHealth_Heal();').length, 1);
+  assert.equal(shape('::SDK::Params::CrHealth_Heal parms{};').length, 1);
+  assert.equal(shape('Params::CrHealth_Heal other, parms;').length, 1);
+  assert.equal(shape('Params::CrHealth_Heal first{}, parms = {};').length, 1);
+  assert.equal(shape('Params::CrHealth_Heal parms[2];', 'parms').length, 1);
+  assert.equal(shape('Params::CrHealth_Heal parms[2];', '&parms[1]').length, 1);
+  assert.deepEqual(shape('Other::SDK::Params::CrHealth_Heal parms{};'), []);
+  assert.deepEqual(shape('Params::CrHealth_Heal* parms = nullptr;', 'parms'), []);
+});
+
+test('params: the SDK invoke helpers count as ProcessEvent calls', () => {
+  const call = (line) => paramsOf(run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', line]) }));
+  assert.equal(call('api->InvokeUFunctionByName(obj, "CrHealth", "Heal", &parms);').length, 1);
+  assert.equal(call('api->InvokeResolvedUFunction(obj, resolved, &parms);').length, 1);
+  assert.deepEqual(call('api->InvokeResolvedUFunction(obj, resolved, block.Data());'), []);
 });
 
 test('params: a static_assert on sizeof is not a guard', () => {
@@ -1705,13 +1774,19 @@ test('params: the dev row fallback block is skipped', () => {
   assert.equal(paramsOf(other).length, 1);
 });
 
-test('params: a lambda and a constructor body are scanned, a guard in the outer function counts', () => {
+test('params: lambda, constructor and operator bodies are scanned', () => {
   const lambda = run({ 'a.cpp': callBody(['auto run = [&]() {', ...PARAMS_CALL, '};']) });
   assert.equal(paramsOf(lambda).length, 1);
   const outer = run({ 'a.cpp': callBody(['if (fn->ParmsSize != sizeof(SDK::Params::CrHealth_Heal)) return;', 'auto run = [&]() {', ...PARAMS_CALL, '};']) });
-  assert.deepEqual(paramsOf(outer), []);
+  assert.equal(paramsOf(outer).length, 1, 'a guard outside the lambda does not cover a local declared inside it');
+  const inside = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'if (fn->ParmsSize != sizeof(parms)) return;', 'auto run = [&]() { obj->ProcessEvent(fn, &parms); };']) });
+  assert.deepEqual(paramsOf(inside), []);
   const ctor = run({ 'a.cpp': 'Holder::Holder(SDK::UObject* obj, SDK::UFunction* fn) : m_obj(obj) {\n' + PARAMS_CALL.join('\n') + '\n}' });
   assert.equal(paramsOf(ctor).length, 1);
+  const call = run({ 'a.cpp': 'void Holder::operator()(SDK::UObject* obj, SDK::UFunction* fn) const {\n' + PARAMS_CALL.join('\n') + '\n}' });
+  assert.equal(paramsOf(call).length, 1);
+  const eq = run({ 'a.cpp': 'bool Holder::operator==(const Holder& o) const {\nSDK::Params::CrHealth_Heal parms{};\no.obj->ProcessEvent(o.fn, &parms);\nreturn true;\n}' });
+  assert.equal(paramsOf(eq).length, 1);
 });
 
 test('params: enforce fails, report passes, auto follows PLUGIN_MAP_MIGRATED', () => {

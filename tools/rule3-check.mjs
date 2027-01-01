@@ -1674,29 +1674,40 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
   return { findings, unresolved, forwardTypeRefs };
 }
 
-// ---- driver --------------------------------------------------------------
-
 // ---- params structs passed to ProcessEvent --------------------------------
 
 // `params`: a local of a game parameters struct (`Params::X` or `SDK::Params::X`, X one of the
 // Game SDK's *_parameters.hpp structs) passed by address to ProcessEvent or a helper named like
-// it (ProcessEvent, CallFunction, Invoke, or any name ending in ProcessEvent). ProcessEvent
-// copies the live ParmsSize bytes to and from that variable, so a build that grew the
-// function's parameters reads and writes past it. One finding per local, at its first call.
-// A function counts as guarded when it
+// it (ProcessEvent, CallFunction, Invoke, InvokeUFunctionByName, InvokeResolvedUFunction, or any
+// name ending in ProcessEvent). ProcessEvent copies the live ParmsSize bytes to and from that
+// variable, so a build that grew the function's parameters reads and writes past it. One finding
+// per local, at its first call. The local needs its own guard: an `if` or `while` condition (or
+// the left side of `&&` or `?` in the call's own statement) that
 //   - compares the live size (ParmsSize, or a loader row's resolvedSize) with sizeof of that
-//     struct or local in a statement before the call, or
-//   - calls PluginMap::ParamsMatch before the call, or
-//   - builds its block with PluginMap::ParamsBlockOf (then no compiled struct is needed).
+//     struct or local, or with the `.size` of the same row, or
+//   - calls PluginMap::ParamsMatch on a row of that struct,
+// and either the `if` body leaves (return, continue, break, throw, goto) with the guard in a
+// block that also holds the call, or the call is inside the guarded body. The operator is read
+// for direction: `==` guards the body, `!=` guards what follows an early exit.
 // A static_assert on sizeof is not a guard: it checks the compiled struct against itself.
 // A plugin's own struct is never reported: only the SDK's parameters struct names count, and
-// only with the Params:: qualifier. Not followed: an alias of a Params type, a local passed to
-// another function that calls ProcessEvent, a guard in a helper the function calls.
-const PROCESS_EVENT_CALL = /ProcessEvent$|^(?:CallFunction|Invoke)$/;
+// only with the Params:: qualifier. Limits are listed in PluginDevelopment.md (Rule 3).
+const PROCESS_EVENT_CALL = /ProcessEvent$|^(?:CallFunction|Invoke|InvokeUFunctionByName|InvokeResolvedUFunction)$/;
 const CONTROL_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'sizeof', 'alignof', 'decltype', 'return']);
+const EXIT_WORDS = new Set(['return', 'continue', 'break', 'throw', 'goto']);
+
+// `operator()(..) {` and `operator==(..) {`: the name before the parameter list is punctuation.
+function isOperatorName(T, open) {
+  for (let k = open - 1; k >= 0 && k >= open - 4; k--) {
+    if (T[k] === 'operator') return true;
+    if (isIdent(T[k])) return false;
+  }
+  return false;
+}
 
 // Whether the `{` at tokens[i] opens a function body: it follows a `)` whose `(` follows a name
-// (or `]`, a lambda), allowing const, noexcept, override, final and a trailing return type.
+// (or `]`, a lambda, or an operator), allowing const, noexcept, override, final and a trailing
+// return type.
 function opensFunctionBody(T, close, i) {
   let j = i - 1;
   for (let guard = 0; guard < 40 && j >= 0; guard++) {
@@ -1706,7 +1717,7 @@ function opensFunctionBody(T, close, i) {
       if (open <= 0) return false;
       const before = T[open - 1];
       if (before === 'noexcept' || before === 'throw') { j = open - 2; continue; }
-      return (isIdent(before) && !CONTROL_KEYWORDS.has(before)) || before === ']' || before === '>';
+      return (isIdent(before) && !CONTROL_KEYWORDS.has(before)) || before === ']' || before === '>' || isOperatorName(T, open);
     }
     if (t === 'const' || t === 'volatile' || t === 'noexcept' || t === 'override' || t === 'final' || t === '&' || t === '&&') { j--; continue; }
     if (isIdent(t) || t === '::' || t === '<' || t === '>' || t === '*' || t === ',') {
@@ -1720,12 +1731,18 @@ function opensFunctionBody(T, close, i) {
   return false;
 }
 
-function isCompare(T, k) {
-  const a = T[k], b = T[k + 1];
-  return (b === '=' && (a === '=' || a === '!' || a === '<' || a === '>')) || a === '<' || a === '>';
+// `Row = SR_PARAMS_SIZE(Class, Function)`: the row's name and the struct it sizes, so a guard on
+// a row clears only the locals of that struct. Collected over the plugin's files.
+export function collectParamsRows(tokens, rows) {
+  const { text: T } = tokens;
+  for (let i = 2; i + 5 < T.length; i++) {
+    if (T[i] !== 'SR_PARAMS_SIZE' || T[i + 1] !== '(' || T[i - 1] !== '=' || !isName(T[i - 2])) continue;
+    if (isName(T[i + 2]) && T[i + 3] === ',' && isName(T[i + 4]) && T[i + 5] === ')') rows.set(T[i - 2], `${T[i + 2]}_${T[i + 4]}`);
+  }
+  return rows;
 }
 
-export function findParamsCalls(tokens, file, paramsStructs) {
+export function findParamsCalls(tokens, file, paramsStructs, rows = new Map()) {
   if (!paramsStructs || !paramsStructs.size) return [];
   const { text: T, line: L, close } = tokens;
   const n = T.length;
@@ -1736,54 +1753,141 @@ export function findParamsCalls(tokens, file, paramsStructs) {
   }
   const findings = [];
   for (const [start, end] of bodies) {
-    // Declarations: [SDK ::] Params :: X name ( { | ; | = | ( )
+    // Declarations: [[::] SDK ::] Params :: X declarator {, declarator} ;  and  auto name = Params::X{...}
     const locals = [];
-    for (let i = start + 1; i < end - 3; i++) {
-      if (T[i] !== 'Params' || T[i + 1] !== '::' || !paramsStructs.has(T[i + 2]) || !isName(T[i + 3])) continue;
-      if (!['{', ';', '=', '('].includes(T[i + 4])) continue;
-      if (T[i - 1] === '::' && (T[i - 2] !== 'SDK' || T[i - 3] === '::')) continue; // Other::Params::X is not the game's
-      locals.push({ struct: T[i + 2], name: T[i + 3], at: i });
+    const blocks = [];
+    for (let i = start + 1; i < end; i++) {
+      const t = T[i];
+      if (t === '{' && close[i] > i) { blocks.push(i); continue; }
+      if (t === '}') { blocks.pop(); continue; }
+      if (t !== 'Params' || T[i + 1] !== '::' || !paramsStructs.has(T[i + 2])) continue;
+      let cs = i;
+      if (T[i - 1] === '::') {
+        if (T[i - 2] !== 'SDK') continue; // Other::Params::X is not the game's
+        cs = i - 2;
+        if (T[cs - 1] === '::') { if (isIdent(T[cs - 2])) continue; cs--; }
+      }
+      const struct = T[i + 2];
+      const scopeStart = blocks.length ? blocks.at(-1) : start;
+      const scopeEnd = blocks.length ? close[blocks.at(-1)] : end;
+      const j = i + 3;
+      if ((T[j] === '{' || T[j] === '(') && close[j] > 0 && T[cs - 1] === '=' && isName(T[cs - 2]) &&
+          (T[cs - 3] === 'auto' || (T[cs - 3] === 'const' && T[cs - 4] === 'auto'))) {
+        locals.push({ struct, name: T[cs - 2], arr: false, declEnd: close[j] + 1, scopeStart, scopeEnd });
+        continue;
+      }
+      const names = [];
+      let k = j, ok = false;
+      for (;;) {
+        if (!isName(T[k])) break;
+        const name = T[k++];
+        let arr = false;
+        while (T[k] === '[' && close[k] > 0) { arr = true; k = close[k] + 1; }
+        if ((T[k] === '{' || T[k] === '(') && close[k] > 0) k = close[k] + 1;
+        else if (T[k] === '=') {
+          k++;
+          while (k < end && T[k] !== ',' && T[k] !== ';') k = (T[k] === '(' || T[k] === '[' || T[k] === '{') && close[k] > 0 ? close[k] + 1 : k + 1;
+        }
+        names.push({ name, arr });
+        if (T[k] === ',') { k++; continue; }
+        ok = T[k] === ';';
+        break;
+      }
+      if (!ok) continue;
+      for (const d of names) locals.push({ struct, name: d.name, arr: d.arr, declEnd: k, scopeStart, scopeEnd });
     }
-    if (!locals.length) continue;
-    // Calls: name ( ... ) with a declared local as an argument.
-    const routed = T.slice(start, end).includes('ParamsBlockOf');
     for (const local of locals) {
+      // The first call in the local's block that passes it.
       let callAt = -1;
-      for (let i = local.at + 5; i < end && callAt < 0; i++) {
+      for (let i = local.declEnd; i < local.scopeEnd && callAt < 0; i++) {
         if (!PROCESS_EVENT_CALL.test(T[i] ?? '') || T[i + 1] !== '(' || close[i + 1] < 0) continue;
         for (let k = i + 2; k < close[i + 1]; k++) {
           if (T[k] !== local.name) continue;
           const prev = T[k - 1];
           if (prev === '.' || prev === '->' || prev === '::') continue;
-          if (T[k + 1] === '.' || T[k + 1] === '->' || T[k + 1] === '[') continue;
+          if (T[k + 1] === '.' || T[k + 1] === '->' || (T[k + 1] === '[' && !local.arr)) continue;
           callAt = i; break;
         }
       }
       if (callAt < 0) continue;
-      let guarded = routed;
-      // A statement before the call that checks the live size against this struct.
-      let s = start + 1;
-      for (let i = start + 1; i < callAt && !guarded; i++) {
-        if (T[i] !== ';' && T[i] !== '{' && T[i] !== '}' && i + 1 !== callAt) continue;
-        const stop = i + 1 === callAt ? callAt : i;
-        let live = false, sized = false, compared = false, matched = false;
-        for (let k = s; k < stop; k++) {
-          const t = T[k];
-          if (t === 'ParmsSize' || t === 'resolvedSize') live = true;
-          else if (t === 'ParamsMatch') matched = true;
-          else if (t === 'sizeof' && T[k + 1] === '(') {
-            for (let m = k + 2; m < close[k + 1]; m++) if (T[m] === local.name || (T[m] === local.struct && T[m - 1] === '::' && T[m - 2] === 'Params')) sized = true;
-          } else if (isCompare(T, k)) compared = true;
-        }
-        if (matched || (live && sized && compared)) guarded = true;
-        s = i + 1;
-      }
-      if (guarded) continue;
+      if (isGuarded(T, close, rows, local, callAt)) continue;
       findings.push({ file, line: L[callAt], kind: 'params', what: `Params::${local.struct} ${local.name}`, struct: local.struct });
     }
   }
   return findings;
 }
+
+// What [a, b) says about the live size of `local`'s struct: null when it guards nothing, else
+// { good } where good is true when the text holds when the size fits, false when it holds when
+// the size does not fit, null when the operator does not say.
+function conditionGuard(T, close, rows, local, a, b) {
+  const sameRow = (row) => !rows.has(row) || rows.get(row) === `${local.struct}`;
+  let live = false, sized = false, compared = false;
+  const liveRows = new Set(), sizeRows = new Set();
+  const ops = new Set();
+  let match = null;
+  for (let k = a; k < b; k++) {
+    const t = T[k];
+    if (t === 'ParmsSize') live = true;
+    else if (t === 'resolvedSize') { live = true; if ((T[k - 1] === '.' || T[k - 1] === '->') && isName(T[k - 2])) liveRows.add(T[k - 2]); }
+    else if (t === 'size' && (T[k - 1] === '.' || T[k - 1] === '->') && isName(T[k - 2])) sizeRows.add(T[k - 2]);
+    else if (t === 'sizeof' && T[k + 1] === '(' && close[k + 1] > 0) {
+      for (let m = k + 2; m < close[k + 1]; m++) if (T[m] === local.name || (T[m] === local.struct && T[m - 1] === '::' && T[m - 2] === 'Params')) sized = true;
+    } else if (t === 'ParamsMatch' && T[k + 1] === '(') {
+      if (sameRow(T[k + 2])) {
+        let p = k - 1;
+        if (T[p] === '::' && isIdent(T[p - 1])) p -= 2;
+        match = { good: T[p] !== '!' };
+      }
+    } else if (t === '=' && T[k + 1] === '=') { compared = true; ops.add('eq'); k++; }
+    else if (t === '!' && T[k + 1] === '=') { compared = true; ops.add('ne'); k++; }
+    else if (t === '<' || t === '>') { compared = true; ops.add('rel'); }
+  }
+  if (match) return match;
+  const ownSize = [...liveRows].some((r) => sizeRows.has(r) && sameRow(r));
+  if (!(compared && live && (sized || ownSize))) return null;
+  if (ops.size === 1 && ops.has('eq')) return { good: true };
+  if (ops.size === 1 && ops.has('ne')) return { good: false };
+  return { good: null };
+}
+
+function isGuarded(T, close, rows, local, callAt) {
+  const { scopeStart, scopeEnd } = local;
+  for (let g = scopeStart; g < callAt; g++) {
+    if ((T[g] !== 'if' && T[g] !== 'while') || T[g + 1] !== '(' || close[g + 1] < 0) continue;
+    const ce = close[g + 1];
+    const info = conditionGuard(T, close, rows, local, g + 2, ce);
+    if (!info) continue;
+    const bs = ce + 1;
+    let be;
+    if (T[bs] === '{' && close[bs] > 0) be = close[bs];
+    else {
+      be = bs;
+      while (be < scopeEnd && T[be] !== ';') be = (T[be] === '(' || T[be] === '[' || T[be] === '{') && close[be] > 0 ? close[be] + 1 : be + 1;
+    }
+    if (callAt > bs && callAt <= be) { if (info.good !== false) return true; continue; }
+    if (callAt <= be || info.good === true) continue;
+    let leaves = false;
+    for (let k = bs; k <= be; k++) if (EXIT_WORDS.has(T[k])) leaves = true;
+    if (!leaves) continue;
+    // The guard's block must still be open at the call.
+    let depth = 0;
+    for (let k = be + 1; k < callAt && depth >= 0; k++) depth += T[k] === '{' ? 1 : T[k] === '}' ? -1 : 0;
+    if (depth >= 0) return true;
+  }
+  // `size == sizeof(x) && Call(..)` and `size == sizeof(x) ? Call(..) : ..` in the call's own statement.
+  let ss = callAt - 1;
+  while (ss > scopeStart && T[ss] !== ';' && T[ss] !== '{' && T[ss] !== '}') ss--;
+  let chained = false;
+  for (let k = ss; k < callAt; k++) if (T[k] === '?' || (T[k] === '&' && T[k + 1] === '&')) chained = true;
+  if (chained) {
+    const info = conditionGuard(T, close, rows, local, ss + 1, callAt);
+    if (info && info.good !== false) return true;
+  }
+  return false;
+}
+
+// ---- driver --------------------------------------------------------------
 
 export function listSources(dirs) {
   const out = [];
@@ -1868,10 +1972,12 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   // SR_SIZE_CHECK lists are plugin-wide; they are complete after the first pass.
   const all = [];
   let unresolved = 0;
+  const paramsRows = new Map();
+  for (const c of codes) collectParamsRows(c.tokens, paramsRows);
   for (const c of codes) {
     if (c.declOnly) continue;
     const r = scan(c, false);
-    all.push(...r.findings, ...findParamsCalls(c.tokens, rel(c.file), idx.paramsStructs));
+    all.push(...r.findings, ...findParamsCalls(c.tokens, rel(c.file), idx.paramsStructs, paramsRows));
     unresolved += r.unresolved;
   }
   const covered = all.filter((f) => ['sizeof', 'stride', 'byvalue'].includes(f.kind) && ctx.sizeChecked.has(f.struct));
