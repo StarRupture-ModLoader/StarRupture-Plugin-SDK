@@ -1499,6 +1499,9 @@ see this, so the tool reads the plugin's sources against the Game-SDK headers an
 | `byvalue` | a game struct held, copied or passed by value |
 | `overlay` | memory cast to a struct the plugin declares itself |
 | `offset` | pointer arithmetic with a hex constant; a large hex literal cast to a pointer, function pointer, pointer-sized integer, or wider than 32-bit integer; a hard address; or a named offset constant. Casts to integers of 32 bits or less and `FGuid` construction remain allowed. |
+| `params` | a local game parameters struct (`SDK::Params::Class_Function`) passed by address to `ProcessEvent`, `CallFunction` or a helper named like them, in a function that never checks the live size |
+
+A `params` finding means the game may pass more or fewer bytes than your compiled struct holds after an update. It is cleared by building the block from the live size (`SR_PARAMS_SIZE` with `PluginMap::ParamsBlockOf`), by `PluginMap::ParamsMatch` before the call, or by comparing the live `ParmsSize` (or a row's `resolvedSize`) with `sizeof` of that struct before the call. A `static_assert` on `sizeof` does not count: it checks the compiled struct against itself. Only structs named in the Game SDK's `*_parameters.hpp`, written with `Params::`, are checked, so your own structs are never reported.
 
 `sizeof`, `stride` and `byvalue` of a struct pass when the plugin lists `SR_SIZE_CHECK(thatStruct)`,
 because the loader then checks the size on the running build. Engine classes (CoreUObject, Engine,

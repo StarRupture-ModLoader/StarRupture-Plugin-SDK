@@ -14,6 +14,9 @@
 //   byvalue   a game struct held, copied or passed by value
 //   overlay   reinterpret_cast or a C cast of memory to a struct the plugin declares itself
 //   offset    pointer arithmetic with a hex constant, a hard address, a named offset constant
+//   params    a game parameters struct (Params::X) declared as a local and passed by address
+//             to ProcessEvent or a ProcessEvent-style call in a function that never checks
+//             the live ParmsSize (see findParamsCalls)
 // sizeof, stride and byvalue of a struct are not flagged when the plugin lists
 // SR_SIZE_CHECK(thatStruct): the loader checks the size on the running build.
 // A stride is also not flagged at a site that steps by the live size of its
@@ -305,6 +308,11 @@ export function loadSdkIndex(sdkDir) {
   for (const f of readdirSync(sdkDir).filter((f) => /_parameters\.hpp$/.test(f))) {
     for (const m of readFileSync(join(sdkDir, f), 'utf8').matchAll(MEMBER_NAME)) extraNames.add(m[1]);
   }
+  // The game's parameters structs (`Params::Class_Function`), told apart from a plugin's own
+  // struct by name: only these names, written with the Params:: qualifier, count.
+  const paramsStructs = new Set();
+  for (const f of readdirSync(sdkDir).filter((f) => /_parameters\.hpp$/.test(f)))
+    for (const m of readFileSync(join(sdkDir, f), 'utf8').matchAll(/^struct\s+(\w+)(?:\s+final)?\s*$/gm)) paramsStructs.add(m[1]);
   const files = readdirSync(sdkDir).filter((f) => /_(classes|structs)\.hpp$/.test(f));
   for (const f of files) {
     const pkg = f.replace(/_(classes|structs)\.hpp$/, '');
@@ -329,6 +337,7 @@ export function loadSdkIndex(sdkDir) {
     }
   }
   types.extraNames = extraNames;
+  types.paramsStructs = paramsStructs;
   return types;
 }
 
@@ -1667,6 +1676,115 @@ function scanFile(ctx, file, code, collect, registerTypes = collect) {
 
 // ---- driver --------------------------------------------------------------
 
+// ---- params structs passed to ProcessEvent --------------------------------
+
+// `params`: a local of a game parameters struct (`Params::X` or `SDK::Params::X`, X one of the
+// Game SDK's *_parameters.hpp structs) passed by address to ProcessEvent or a helper named like
+// it (ProcessEvent, CallFunction, Invoke, or any name ending in ProcessEvent). ProcessEvent
+// copies the live ParmsSize bytes to and from that variable, so a build that grew the
+// function's parameters reads and writes past it. One finding per local, at its first call.
+// A function counts as guarded when it
+//   - compares the live size (ParmsSize, or a loader row's resolvedSize) with sizeof of that
+//     struct or local in a statement before the call, or
+//   - calls PluginMap::ParamsMatch before the call, or
+//   - builds its block with PluginMap::ParamsBlockOf (then no compiled struct is needed).
+// A static_assert on sizeof is not a guard: it checks the compiled struct against itself.
+// A plugin's own struct is never reported: only the SDK's parameters struct names count, and
+// only with the Params:: qualifier. Not followed: an alias of a Params type, a local passed to
+// another function that calls ProcessEvent, a guard in a helper the function calls.
+const PROCESS_EVENT_CALL = /ProcessEvent$|^(?:CallFunction|Invoke)$/;
+const CONTROL_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'sizeof', 'alignof', 'decltype', 'return']);
+
+// Whether the `{` at tokens[i] opens a function body: it follows a `)` whose `(` follows a name
+// (or `]`, a lambda), allowing const, noexcept, override, final and a trailing return type.
+function opensFunctionBody(T, close, i) {
+  let j = i - 1;
+  for (let guard = 0; guard < 40 && j >= 0; guard++) {
+    const t = T[j];
+    if (t === ')') {
+      const open = close[j];
+      if (open <= 0) return false;
+      const before = T[open - 1];
+      if (before === 'noexcept' || before === 'throw') { j = open - 2; continue; }
+      return (isIdent(before) && !CONTROL_KEYWORDS.has(before)) || before === ']' || before === '>';
+    }
+    if (t === 'const' || t === 'volatile' || t === 'noexcept' || t === 'override' || t === 'final' || t === '&' || t === '&&') { j--; continue; }
+    if (isIdent(t) || t === '::' || t === '<' || t === '>' || t === '*' || t === ',') {
+      // A trailing return type: walk back to its `->`.
+      let k = j;
+      while (k >= 0 && k > j - 12 && T[k] !== '->' && T[k] !== ';' && T[k] !== '{' && T[k] !== '}') k--;
+      if (k >= 0 && T[k] === '->') { j = k - 1; continue; }
+    }
+    return false;
+  }
+  return false;
+}
+
+function isCompare(T, k) {
+  const a = T[k], b = T[k + 1];
+  return (b === '=' && (a === '=' || a === '!' || a === '<' || a === '>')) || a === '<' || a === '>';
+}
+
+export function findParamsCalls(tokens, file, paramsStructs) {
+  if (!paramsStructs || !paramsStructs.size) return [];
+  const { text: T, line: L, close } = tokens;
+  const n = T.length;
+  const bodies = [];
+  for (let i = 0; i < n; i++) {
+    if (T[i] !== '{' || close[i] < 0) continue;
+    if (opensFunctionBody(T, close, i)) { bodies.push([i, close[i]]); i = close[i]; }
+  }
+  const findings = [];
+  for (const [start, end] of bodies) {
+    // Declarations: [SDK ::] Params :: X name ( { | ; | = | ( )
+    const locals = [];
+    for (let i = start + 1; i < end - 3; i++) {
+      if (T[i] !== 'Params' || T[i + 1] !== '::' || !paramsStructs.has(T[i + 2]) || !isName(T[i + 3])) continue;
+      if (!['{', ';', '=', '('].includes(T[i + 4])) continue;
+      if (T[i - 1] === '::' && (T[i - 2] !== 'SDK' || T[i - 3] === '::')) continue; // Other::Params::X is not the game's
+      locals.push({ struct: T[i + 2], name: T[i + 3], at: i });
+    }
+    if (!locals.length) continue;
+    // Calls: name ( ... ) with a declared local as an argument.
+    const routed = T.slice(start, end).includes('ParamsBlockOf');
+    for (const local of locals) {
+      let callAt = -1;
+      for (let i = local.at + 5; i < end && callAt < 0; i++) {
+        if (!PROCESS_EVENT_CALL.test(T[i] ?? '') || T[i + 1] !== '(' || close[i + 1] < 0) continue;
+        for (let k = i + 2; k < close[i + 1]; k++) {
+          if (T[k] !== local.name) continue;
+          const prev = T[k - 1];
+          if (prev === '.' || prev === '->' || prev === '::') continue;
+          if (T[k + 1] === '.' || T[k + 1] === '->' || T[k + 1] === '[') continue;
+          callAt = i; break;
+        }
+      }
+      if (callAt < 0) continue;
+      let guarded = routed;
+      // A statement before the call that checks the live size against this struct.
+      let s = start + 1;
+      for (let i = start + 1; i < callAt && !guarded; i++) {
+        if (T[i] !== ';' && T[i] !== '{' && T[i] !== '}' && i + 1 !== callAt) continue;
+        const stop = i + 1 === callAt ? callAt : i;
+        let live = false, sized = false, compared = false, matched = false;
+        for (let k = s; k < stop; k++) {
+          const t = T[k];
+          if (t === 'ParmsSize' || t === 'resolvedSize') live = true;
+          else if (t === 'ParamsMatch') matched = true;
+          else if (t === 'sizeof' && T[k + 1] === '(') {
+            for (let m = k + 2; m < close[k + 1]; m++) if (T[m] === local.name || (T[m] === local.struct && T[m - 1] === '::' && T[m - 2] === 'Params')) sized = true;
+          } else if (isCompare(T, k)) compared = true;
+        }
+        if (matched || (live && sized && compared)) guarded = true;
+        s = i + 1;
+      }
+      if (guarded) continue;
+      findings.push({ file, line: L[callAt], kind: 'params', what: `Params::${local.struct} ${local.name}`, struct: local.struct });
+    }
+  }
+  return findings;
+}
+
 export function listSources(dirs) {
   const out = [];
   const walk = (d) => {
@@ -1753,7 +1871,7 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   for (const c of codes) {
     if (c.declOnly) continue;
     const r = scan(c, false);
-    all.push(...r.findings);
+    all.push(...r.findings, ...findParamsCalls(c.tokens, rel(c.file), idx.paramsStructs));
     unresolved += r.unresolved;
   }
   const covered = all.filter((f) => ['sizeof', 'stride', 'byvalue'].includes(f.kind) && ctx.sizeChecked.has(f.struct));
@@ -1771,6 +1889,7 @@ const MESSAGES = {
   byvalue: (f) => `${f.what}: a game struct held by value uses its compiled layout; list SR_SIZE_CHECK(${f.struct}) or hold a pointer`,
   overlay: (f) => `${f.what}: the plugin's own ${f.struct} laid over memory has a compiled layout; request the member by name from the loader instead`,
   offset: (f) => `compiled offset or address (${f.what}): resolve it by name through the loader`,
+  params: (f) => `${f.what} is passed to ProcessEvent with its compiled size and nothing checks the live ParmsSize: use SR_PARAMS_SIZE with PluginMap::ParamsBlockOf, or compare the live size with sizeof(SDK::Params::${f.struct}) first`,
 };
 
 export function formatFinding(f, severity, prefix = '') {

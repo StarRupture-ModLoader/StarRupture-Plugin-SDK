@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { check, main, listSources, applyAllow, stripNonCode, blankDevRowFallback, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
+import { check, main, formatFinding, listSources, applyAllow, stripNonCode, blankDevRowFallback, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
 
 const member = (type, name, off) => `\t${type.padEnd(45)} ${name};`.padEnd(70) + ` // 0x${off.toString(16).padStart(4, '0')}(0x0008)(ZeroConstructor)`;
 
@@ -74,6 +74,26 @@ const NETCORE = [
   '',
 ].join('\n');
 
+const PARAMETERS = [
+  'SDK_NAMESPACE_START',
+  'SDK_PARAM_NAMESPACE_START',
+  '',
+  '// Function Chimera.CrHealth.Heal',
+  'struct CrHealth_Heal final',
+  '{',
+  'public:',
+  member('int32', 'Amount', 0x0),
+  '};',
+  '',
+  '// Function Chimera.CrHealth.Query',
+  'struct CrHealth_Query final',
+  '{',
+  'public:',
+  member('bool', 'ReturnValue', 0x0),
+  '};',
+  '',
+].join('\n');
+
 const ALLOW = {
   gamePackages: [{ pattern: '^Chimera', reason: 'game code' }],
   enginePackages: [{ names: ['Engine', 'CoreUObject', 'NetCore'], reason: 'engine layout' }],
@@ -89,6 +109,7 @@ function fixture(files, { allow = ALLOW } = {}) {
   writeFileSync(join(sdk, 'Chimera_classes.hpp'), CHIMERA);
   writeFileSync(join(sdk, 'Engine_classes.hpp'), ENGINE);
   writeFileSync(join(sdk, 'NetCore_classes.hpp'), NETCORE);
+  writeFileSync(join(sdk, 'Chimera_parameters.hpp'), PARAMETERS);
   for (const [name, body] of Object.entries(files)) writeFileSync(join(src, name), body);
   const allowFile = join(root, 'allow.json');
   writeFileSync(allowFile, JSON.stringify(allow));
@@ -1597,4 +1618,112 @@ test('a hard address in extra parentheses after a named cast is reported', () =>
     'auto* d = reinterpret_cast<void*>((Compute(0x12345678)));',
   ].join('\n') });
   assert.deepEqual(r.findings.map((x) => [x.kind, x.line]), [['offset', 1], ['offset', 2], ['offset', 3]]);
+});
+
+// ---- params: a game parameters struct passed to ProcessEvent ----------------
+
+const callBody = (lines) => ['void f(SDK::UObject* obj, SDK::UFunction* fn) {', ...lines, '}'].join('\n');
+const PARAMS_CALL = ['SDK::Params::CrHealth_Heal parms{};', 'parms.Amount = 5;', 'obj->ProcessEvent(fn, &parms);'];
+const paramsOf = (r) => r.findings.filter((x) => x.kind === 'params');
+
+test('params: a local game parameters struct passed to ProcessEvent is reported at the call', () => {
+  const r = run({ 'a.cpp': callBody(PARAMS_CALL) });
+  assert.deepEqual(r.findings.map((x) => [x.kind, x.line, x.what]), [['params', 4, 'Params::CrHealth_Heal parms']]);
+  assert.match(formatFinding(r.findings[0], 'warning'), /RULE3 params: .*ParmsSize/);
+});
+
+test('params: the bare Params:: name, a by-address helper and a reused local count once', () => {
+  const r = run({ 'a.cpp': callBody(['Params::CrHealth_Query q;', 'SafeProcessEvent(obj, fn, &q);', 'obj->ProcessEvent(fn, &q);']) });
+  assert.deepEqual(r.findings.map((x) => [x.kind, x.line]), [['params', 3]]);
+});
+
+test('params: comparing the live size with sizeof before the call is a guard', () => {
+  for (const guard of [
+    'if (fn->ParmsSize != sizeof(SDK::Params::CrHealth_Heal)) return;',
+    'if (sizeof(parms) != fn->ParmsSize) return;',
+    'if (g_heal.resolvedSize < sizeof(Params::CrHealth_Heal)) { return; }',
+  ]) {
+    const r = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', guard, 'obj->ProcessEvent(fn, &parms);']) });
+    assert.deepEqual(paramsOf(r), [], guard);
+  }
+  const after = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'obj->ProcessEvent(fn, &parms);', 'if (fn->ParmsSize != sizeof(parms)) return;']) });
+  assert.equal(paramsOf(after).length, 1);
+  const wrong = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'if (fn->ParmsSize != sizeof(SDK::Params::CrHealth_Query)) return;', 'obj->ProcessEvent(fn, &parms);']) });
+  assert.equal(paramsOf(wrong).length, 1);
+  const noCompare = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'auto live = fn->ParmsSize; auto mine = sizeof(parms);', 'obj->ProcessEvent(fn, &parms);']) });
+  assert.equal(paramsOf(noCompare).length, 1);
+});
+
+test('params: ParamsMatch before the call and ParamsBlockOf in the function are guards', () => {
+  const match = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'if (!PluginMap::ParamsMatch(g_heal, { &g_amount })) return;', 'obj->ProcessEvent(fn, &parms);']) });
+  assert.deepEqual(paramsOf(match), []);
+  const block = run({ 'a.cpp': callBody(['PluginMap::ParamsBlock block = PluginMap::ParamsBlockOf(g_heal, { &g_amount });', 'if (!block) return;', 'SDK::Params::CrHealth_Heal parms{};', 'PluginMap::Call(obj, fn, block);', 'obj->ProcessEvent(fn, &parms);']) });
+  assert.deepEqual(paramsOf(block), []);
+  const late = run({ 'a.cpp': callBody(['SDK::Params::CrHealth_Heal parms{};', 'obj->ProcessEvent(fn, &parms);', 'if (!PluginMap::ParamsMatch(g_heal, { &g_amount })) return;']) });
+  assert.equal(paramsOf(late).length, 1);
+});
+
+test('params: a static_assert on sizeof is not a guard', () => {
+  const r = run({ 'a.cpp': [
+    'static_assert(sizeof(SDK::Params::CrHealth_Heal) == 0x4, "size");',
+    callBody(['static_assert(sizeof(SDK::Params::CrHealth_Heal) == 0x4, "size");', ...PARAMS_CALL]),
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => [x.kind, x.line]), [['params', 6]]);
+});
+
+test('params: a plugin struct of any other name or namespace is ignored', () => {
+  const r = run({ 'a.cpp': [
+    'struct MyParams { int a; };',
+    'namespace Mine { namespace Params { struct CrHealth_Heal { int a; }; } }',
+    callBody(['MyParams mine{};', 'obj->ProcessEvent(fn, &mine);', 'Mine::Params::CrHealth_Heal own{};', 'obj->ProcessEvent(fn, &own);', 'Params::NotInTheSdk other{};', 'obj->ProcessEvent(fn, &other);']),
+  ].join('\n') });
+  assert.deepEqual(paramsOf(r), []);
+});
+
+test('params: a struct not passed to a call, a reference parameter and a member access are ignored', () => {
+  const r = run({ 'a.cpp': [
+    'void g(SDK::Params::CrHealth_Heal& given, SDK::UObject* obj, SDK::UFunction* fn) { obj->ProcessEvent(fn, &given); }',
+    callBody(['SDK::Params::CrHealth_Heal parms{};', 'int a = parms.Amount;', 'Use(&parms);', 'obj->ProcessEvent(fn, &other.parms);']),
+  ].join('\n') });
+  assert.deepEqual(paramsOf(r), []);
+});
+
+test('params: an allow entry covers one site and a stale one is reported', () => {
+  const allow = { ...ALLOW, exceptions: [{ plugin: 'Fake', file: 'a.cpp', kind: 'params', what: 'Params::CrHealth_Heal parms', reason: 'signature never changes' }] };
+  const r = run({ 'a.cpp': callBody(PARAMS_CALL) }, { allow });
+  assert.deepEqual(r.findings, []);
+  assert.deepEqual(r.allowed.map((x) => [x.kind, x.reason]), [['params', 'signature never changes']]);
+  const other = run({ 'a.cpp': callBody(PARAMS_CALL) }, { allow: { ...ALLOW, exceptions: [{ ...allow.exceptions[0], what: 'Params::CrHealth_Query q' }] } });
+  assert.equal(paramsOf(other).length, 1);
+  assert.equal(other.stale.length, 1);
+});
+
+test('params: the dev row fallback block is skipped', () => {
+  const r = run({ 'a.cpp': callBody(['#ifdef PLUGIN_DEV_ROW_FALLBACK', ...PARAMS_CALL, '#endif']) });
+  assert.deepEqual(paramsOf(r), []);
+  const other = run({ 'a.cpp': callBody(['#ifndef PLUGIN_DEV_ROW_FALLBACK', ...PARAMS_CALL, '#endif']) });
+  assert.equal(paramsOf(other).length, 1);
+});
+
+test('params: a lambda and a constructor body are scanned, a guard in the outer function counts', () => {
+  const lambda = run({ 'a.cpp': callBody(['auto run = [&]() {', ...PARAMS_CALL, '};']) });
+  assert.equal(paramsOf(lambda).length, 1);
+  const outer = run({ 'a.cpp': callBody(['if (fn->ParmsSize != sizeof(SDK::Params::CrHealth_Heal)) return;', 'auto run = [&]() {', ...PARAMS_CALL, '};']) });
+  assert.deepEqual(paramsOf(outer), []);
+  const ctor = run({ 'a.cpp': 'Holder::Holder(SDK::UObject* obj, SDK::UFunction* fn) : m_obj(obj) {\n' + PARAMS_CALL.join('\n') + '\n}' });
+  assert.equal(paramsOf(ctor).length, 1);
+});
+
+test('params: enforce fails, report passes, auto follows PLUGIN_MAP_MIGRATED', () => {
+  const body = callBody(PARAMS_CALL);
+  assert.equal(run({ 'a.cpp': body }, { mode: 'enforce' }).enforced, true);
+  assert.equal(run({ 'a.cpp': body }, { mode: 'report' }).enforced, false);
+  assert.equal(run({ 'a.cpp': body }, { mode: 'auto' }).enforced, false);
+  assert.equal(run({ 'a.cpp': body, 'm.h': 'static const unsigned kFlags = PLUGIN_MAP_MIGRATED;\n' }, { mode: 'auto' }).enforced, true);
+  const f = fixture({ 'a.cpp': body });
+  try {
+    const base = ['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--allow', f.allowFile];
+    assert.equal(main([...base, '--mode', 'enforce']), EXIT_VIOLATION);
+    assert.equal(main([...base, '--mode', 'report']), EXIT_OK);
+  } finally { f.done(); }
 });
