@@ -17,6 +17,8 @@
 //   params    a game parameters struct (Params::X) declared as a local and passed by address
 //             to ProcessEvent or a ProcessEvent-style call in a function that never checks
 //             the live ParmsSize (see findParamsCalls)
+//   pattern   a hex byte pattern passed to a raw scan helper with no version map key.
+//             REPORT ONLY: never a finding, never in the allow file, never changes the exit code
 // sizeof, stride and byvalue of a struct are not flagged when the plugin lists
 // SR_SIZE_CHECK(thatStruct): the loader checks the size on the running build.
 // A stride is also not flagged at a site that steps by the live size of its
@@ -1918,6 +1920,8 @@ export function isBytePattern(s) {
 }
 
 // Comments become spaces (newlines kept); strings stay; char literal contents become spaces.
+// A raw string R"d(...)d" becomes an ordinary string token (its newlines move behind it, so
+// line numbers after it still match), as stripNonCode reads it.
 export function stripCommentsKeepStrings(src) {
   let out = '';
   const n = src.length;
@@ -1928,6 +1932,14 @@ export function stripCommentsKeepStrings(src) {
       const end = src.indexOf('*/', i + 2);
       const stop = end < 0 ? n : end + 2;
       for (; i < stop; i++) out += src[i] === '\n' ? '\n' : ' ';
+    } else if (c === 'R' && d === '"' && /[^A-Za-z0-9_]/.test(src[i - 1] ?? ' ')) {
+      const open = src.indexOf('(', i + 2);
+      const delim = open < 0 ? '' : src.slice(i + 2, open);
+      const end = open < 0 ? -1 : src.indexOf(')' + delim + '"', open);
+      const stop = end < 0 ? n : end + delim.length + 2;
+      const body = end < 0 ? '' : src.slice(open + 1, end);
+      out += ' "' + body.replace(/["\\\n]/g, ' ') + '"' + (body.match(/\n/g) ?? []).join('');
+      i = stop;
     } else if (c === '"') {
       out += c; i++;
       while (i < n && src[i] !== '"' && src[i] !== '\n') { if (src[i] === '\\') { out += src[i++]; } out += src[i++] ?? ''; }
@@ -1966,26 +1978,42 @@ function stringRun(T, i) {
   return k > i ? { value: v, end: k } : null;
 }
 
+// A declaration's initialiser: `open` is the `=` or `{` after the declared name (or after its
+// `[]`). Its name, or null when this is not a declaration (`req.pattern = ".."`, `x = ".."`).
+function declaredName(T, close, open) {
+  let nameAt = open - 1;
+  if (T[nameAt] === ']' && close[nameAt] > 0) nameAt = close[nameAt] - 1;
+  const name = T[nameAt];
+  if (!isName(name)) return null;
+  const before = T[nameAt - 1];
+  const typeLike = before === '*' || before === '&' || before === '>' || before === '&&' ||
+    (isIdent(before) && !['return', 'else', 'case', 'throw', 'delete', 'new', 'goto', 'do', 'struct', 'class', 'enum', 'union', 'namespace'].includes(before));
+  return typeLike ? name : null;
+}
+
 // Constants that hold a byte pattern: name -> patterns. Collected over every file of the plugin.
+// Only a declaration counts (`const char* kX = ".."`, `char kX[] = ".."`, `kX[]{".."}`,
+// `std::array<const char*, 2> kX = {..}`, `#define X ".."`), never an assignment to a member.
 export function collectPatternConsts(tokens, consts) {
   const { text: T, close } = tokens;
   for (let i = 1; i < T.length; i++) {
     if (STRING_TOKEN.test(T[i]) && STRING_TOKEN.test(T[i - 1])) continue;
     const run = stringRun(T, i);
-    if (run && isBytePattern(run.value)) {
-      const p = i - 1;
-      let name = null;
-      if ((T[p] === '=' || T[p] === '{') && isIdent(T[p - 1])) name = T[p - 1];
-      else if (T[p] === '=' && T[p - 1] === ']' && close[p - 1] > 0) name = T[close[p - 1] - 1];
-      else if (isIdent(T[p]) && T[p - 1] === 'define' && T[p - 2] === '#') name = T[p];
-      if (name && isName(name)) consts.set(name, [run.value]);
-    }
+    if (!run || !isBytePattern(run.value)) continue;
+    const p = i - 1;
+    let name = null;
+    if (T[p] === '=' || T[p] === '{') name = declaredName(T, close, p);
+    else if (isIdent(T[p]) && T[p - 1] === 'define' && T[p - 2] === '#') name = T[p];
+    if (name && isName(name)) consts.set(name, [run.value]);
   }
   for (let j = 1; j + 1 < T.length; j++) {
-    if (T[j] !== '=' || T[j + 1] !== '{' || T[j - 1] !== ']' || close[j - 1] < 1 || close[j + 1] < 0) continue;
-    const name = T[close[j - 1] - 1];
+    let open = -1;
+    if (T[j] === '=' && T[j + 1] === '{') open = j + 1;
+    else if (T[j] === '{' && (T[j - 1] === ']' || isName(T[j - 1]))) open = j;
+    const name = open < 0 || close[open] < 0 ? null : declaredName(T, close, j);
+    if (!name) continue;
     const values = [];
-    for (let k = j + 2; k < close[j + 1]; k++) {
+    for (let k = open + 1; k < close[open]; k++) {
       const run = stringRun(T, k);
       if (!run) continue;
       if (isBytePattern(run.value)) values.push(run.value);
@@ -2005,25 +2033,44 @@ function functionBodies(T, close) {
   return bodies;
 }
 
+// The parameter names of the list `(` at `open`, by position (null for one without a name).
+function paramNamesOf(T, close, open) {
+  const end = close[open];
+  const params = [];
+  let cur = [];
+  for (let k = open + 1; k < end; k++) {
+    if ((T[k] === '(' || T[k] === '[' || T[k] === '{') && close[k] > k) { cur.push(T[k]); k = close[k] - 1; continue; }
+    if (T[k] === ',') { params.push(cur); cur = []; } else cur.push(T[k]);
+  }
+  if (cur.length) params.push(cur);
+  return params.map((p) => {
+    const eq = p.indexOf('=');
+    const head = eq < 0 ? p : p.slice(0, eq);
+    return isName(head.at(-1)) ? head.at(-1) : null;
+  });
+}
+
 // The function whose body opens at `s`: its name and parameter names, by position.
 function functionHeader(T, close, s) {
   let j = s - 1;
   while (j > 0 && j > s - 12 && T[j] !== ')') j--;
   if (T[j] !== ')' || close[j] < 1) return null;
-  const open = close[j];
-  const params = [];
-  let cur = [];
-  for (let k = open + 1; k < j; k++) {
-    if ((T[k] === '(' || T[k] === '[' || T[k] === '{') && close[k] > k) { cur.push(T[k]); k = close[k] - 1; continue; }
-    if (T[k] === ',') { params.push(cur); cur = []; } else cur.push(T[k]);
+  return { name: T[close[j] - 1], names: paramNamesOf(T, close, close[j]) };
+}
+
+// Local and file-scope lambdas bound to a name: `auto find = [&](const char* p) { ... };`
+function findLambdas(T, close) {
+  const out = [];
+  for (let i = 1; i + 1 < T.length; i++) {
+    if (T[i] !== '=' || T[i + 1] !== '[' || !isName(T[i - 1]) || close[i + 1] < 0) continue;
+    let j = close[i + 1] + 1;
+    let names = [];
+    if (T[j] === '(' && close[j] > 0) { names = paramNamesOf(T, close, j); j = close[j] + 1; }
+    for (let g = 0; g < 12 && j < T.length && T[j] !== '{' && T[j] !== ';'; g++) j++;
+    if (T[j] !== '{' || close[j] < 0) continue;
+    out.push({ name: T[i - 1], at: i, names, body: [j, close[j]], wrapped: new Set() });
   }
-  if (cur.length) params.push(cur);
-  const names = params.map((p) => {
-    const eq = p.indexOf('=');
-    const head = eq < 0 ? p : p.slice(0, eq);
-    return isName(head.at(-1)) ? head.at(-1) : null;
-  });
-  return { name: T[open - 1], names };
+  return out;
 }
 
 function splitArgs(T, close, open) {
@@ -2037,21 +2084,39 @@ function splitArgs(T, close, open) {
   return args;
 }
 
-// One argument or right-hand side [a, b): a pattern, a parameter name, or nothing.
-function classifyPatternArg(T, consts, a, b, paramNames) {
-  const run = a < b ? stringRun(T, a) : null;
-  if (run && run.end === b) return isBytePattern(run.value) ? { pattern: run.value } : null;
+// One argument or right-hand side [a, b): the patterns and parameter names it can be.
+// `server ? kA : kB` gives both branches.
+function classifyPatternArg(T, close, consts, a, b) {
+  if (a >= b) return [];
+  while (T[a] === '(' && close[a] === b - 1) { a++; b--; }
+  for (let k = a; k < b; k++) {
+    if ((T[k] === '(' || T[k] === '[' || T[k] === '{') && close[k] > k) { k = close[k]; continue; }
+    if (T[k] !== '?') continue;
+    let depth = 0, colon = -1;
+    for (let m = k + 1; m < b; m++) {
+      if ((T[m] === '(' || T[m] === '[' || T[m] === '{') && close[m] > m) { m = close[m]; continue; }
+      if (T[m] === '?') depth++;
+      else if (T[m] === ':') { if (depth === 0) { colon = m; break; } depth--; }
+    }
+    if (colon < 0) return [];
+    return [...classifyPatternArg(T, close, consts, k + 1, colon), ...classifyPatternArg(T, close, consts, colon + 1, b)];
+  }
+  const run = stringRun(T, a);
+  if (run && run.end === b) return isBytePattern(run.value) ? [{ pattern: run.value }] : [];
   let lo = a, hi = b;
   if (T[lo] === '&') lo++;
   if (T[hi - 1] === ')' && T[hi - 2] === '(' && (T[hi - 3] === 'c_str' || T[hi - 3] === 'data') && T[hi - 4] === '.') hi -= 4;
   if (T[hi - 1] === ']' && T[hi - 2] === '0' && T[hi - 3] === '[') hi -= 3;
-  if (hi <= lo || !isName(T[hi - 1])) return null;
-  for (let k = lo; k < hi - 1; k += 2) if (!isName(T[k]) || T[k + 1] !== '::') return null;
-  if (T[hi - 2] !== undefined && hi - 1 > lo && T[hi - 2] !== '::') return null;
+  if (hi <= lo || !isName(T[hi - 1])) return [];
+  for (let k = lo; k < hi - 1; k += 2) if (!isName(T[k]) || T[k + 1] !== '::') return [];
+  if (T[hi - 2] !== undefined && hi - 1 > lo && T[hi - 2] !== '::') return [];
   const name = T[hi - 1];
-  if (hi - 1 === lo && paramNames?.includes(name)) return { param: name };
+  if (hi - 1 === lo) {
+    const values = consts.get(name);
+    return [{ name, values }];
+  }
   const values = consts.get(name);
-  return values ? { pattern: values[0] } : null;
+  return values ? [{ pattern: values[0] }] : [];
 }
 
 function previewPattern(p) {
@@ -2059,32 +2124,74 @@ function previewPattern(p) {
   return parts.slice(0, 6).join(' ') + (parts.length > 6 ? ' ...' : '');
 }
 
+const MAP_KEY_FLAG = 'PLUGIN_SCAN_FLAG_MAP_KEY';
+
 // Findings for one file. `wrappers` maps a plugin function's name to the positions of its
-// parameters that reach a scan helper; the first call (register = true) only fills it.
+// parameters that reach a scan helper; the registering calls (register = true) only fill it,
+// and repeat until it stops growing, so a wrapper of a wrapper is found.
 export function findPatternUses(tokens, file, consts, wrappers, register = false) {
   const { text: T, line: L, close } = tokens;
   const bodies = functionBodies(T, close);
+  const lambdas = findLambdas(T, close);
   const findings = [];
   const bodyOf = (i) => bodies.find(([s, e]) => i > s && i < e) ?? null;
-  const mapKeyIn = (range) => {
-    const [s, e] = range ?? [0, T.length - 1];
-    for (let k = s; k <= e; k++) if (T[k] === 'PLUGIN_SCAN_FLAG_MAP_KEY') return true;
-    return false;
+  const has = (s, e, name) => { for (let k = s; k <= e; k++) if (T[k] === name) return true; return false; };
+  const stmtEnd = (k) => {
+    while (k < T.length && T[k] !== ';') { k = (T[k] === '(' || T[k] === '[' || T[k] === '{') && close[k] > k ? close[k] + 1 : k + 1; }
+    return Math.min(k, T.length - 1);
   };
-  const sink = (at, a, b) => {
+  // Whether the request object named `x` (or the brace initialiser [s, e]) carries a map key:
+  // a statement that names it and PLUGIN_SCAN_FLAG_MAP_KEY, or builds it with PluginMap::Request.
+  // A PluginScanCandidate is a locator of some request, never a request of its own.
+  const namedRequest = (x, range) => {
+    const [s, e] = range ?? [0, T.length - 1];
+    for (let k = Math.max(s - 40, 0); k <= e; k++) {
+      if (T[k] !== x || T[k - 1] === '.' || T[k - 1] === '->' || T[k - 1] === '::') continue;
+      for (let m = k - 1; m >= 0 && k - m < 15 && !['{', '}', ';', ',', '('].includes(T[m]); m--) if (T[m] === 'PluginScanCandidate') return 'candidate';
+      if (k < s) continue;
+      const end = stmtEnd(k);
+      for (let m = k; m <= end; m++) {
+        if (T[m] === MAP_KEY_FLAG) return 'keyed';
+        if (T[m] === 'Request' && T[m + 1] === '(' && T[k + 1] === '=') return 'keyed';
+      }
+    }
+    return 'bare';
+  };
+  const enclosingBrace = (i) => {
+    for (let k = i - 1; k > 0; k--) {
+      if ((T[k] === '}' || T[k] === ')' || T[k] === ']') && close[k] >= 0 && close[k] < k) { k = close[k]; continue; }
+      if (T[k] === '{' && close[k] > i) return [k, close[k]];
+      if (T[k] === ';') return null;
+    }
+    return null;
+  };
+  // Where a parameter named `name` lives at `at`: the innermost lambda with it, else the function.
+  const ownerOf = (at, name) => {
+    let lam = null;
+    for (const l of lambdas) if (at > l.body[0] && at < l.body[1] && l.names.includes(name) && (!lam || l.body[0] > lam.body[0])) lam = l;
+    if (lam) return { set: lam.wrapped, idx: lam.names.indexOf(name) };
     const body = bodyOf(at);
     const header = body ? functionHeader(T, close, body[0]) : null;
-    const c = classifyPatternArg(T, consts, a, b, header?.names.filter(Boolean));
-    if (!c) return;
-    if (c.param) {
-      if (header && register) {
-        const set = wrappers.get(header.name) ?? new Set();
-        set.add(header.names.indexOf(c.param));
-        wrappers.set(header.name, set);
-      }
-      return;
+    if (header && isName(header.name) && header.names.includes(name)) {
+      const set = wrappers.get(header.name) ?? new Set();
+      wrappers.set(header.name, set);
+      return { set, idx: header.names.indexOf(name) };
     }
-    if (!register) findings.push({ file, line: L[at], kind: 'pattern', what: previewPattern(c.pattern) });
+    return null;
+  };
+  const sink = (at, a, b) => {
+    const seen = new Set();
+    for (const c of classifyPatternArg(T, close, consts, a, b)) {
+      if (c.name !== undefined) {
+        const owner = ownerOf(at, c.name);
+        if (owner) { owner.set.add(owner.idx); continue; }
+        if (!c.values) continue;
+        c.pattern = c.values[0];
+      }
+      if (register || !c.pattern || seen.has(c.pattern)) continue;
+      seen.add(c.pattern);
+      findings.push({ file, line: L[at], kind: 'pattern', what: previewPattern(c.pattern) });
+    }
   };
   for (let i = 1; i < T.length; i++) {
     const t = T[i];
@@ -2093,10 +2200,34 @@ export function findPatternUses(tokens, file, consts, wrappers, register = false
     } else if (t === 'pattern' && (T[i - 1] === '.' || T[i - 1] === '->') && T[i + 1] === '=' && T[i + 2] !== '=') {
       let e = i + 2;
       while (e < T.length && T[e] !== ';' && T[e] !== ',' && T[e] !== '}') e = (T[e] === '(' || T[e] === '[' || T[e] === '{') && close[e] > e ? close[e] + 1 : e + 1;
-      if (!mapKeyIn(bodyOf(i))) sink(i, i + 2, e);
-    } else if (wrappers.has(t) && T[i + 1] === '(' && close[i + 1] > 0 && T[close[i + 1] + 1] !== '{' && !register) {
+      const recv = T[i - 2];
+      let state;
+      if (isName(recv)) state = namedRequest(recv, bodyOf(i));
+      else if (recv === '{' || recv === ',') {
+        const br = enclosingBrace(i);
+        state = br && has(br[0], br[1], MAP_KEY_FLAG) ? 'keyed' : 'bare';
+      } else {
+        const [s, en] = bodyOf(i) ?? [0, T.length - 1];
+        state = has(s, en, MAP_KEY_FLAG) ? 'keyed' : 'bare';
+      }
+      if (state === 'bare') sink(i, i + 2, e);
+    } else if (t === 'PluginScanRequest' && T[i - 1] !== 'sizeof') {
+      let j = i + 1;
+      if (isName(T[j])) j++;
+      if (T[j] === '=') j++;
+      if (T[j] === '{' && close[j] > 0 && T[j + 1] !== '.' && !has(j, close[j], MAP_KEY_FLAG)) {
+        const args = splitArgs(T, close, j);
+        if (args[2]) sink(args[2][0], args[2][0], args[2][1]);
+      }
+    } else if (T[i + 1] === '(' && close[i + 1] > 0 && T[close[i + 1] + 1] !== '{' && T[i - 1] !== '.' && T[i - 1] !== '->' && T[i - 1] !== '::') {
+      const sets = [];
+      if (wrappers.has(t)) sets.push(wrappers.get(t));
+      let lam = null;
+      for (const l of lambdas) if (l.name === t && l.at < i) lam = l;
+      if (lam && lam.wrapped.size) sets.push(lam.wrapped);
+      if (!sets.length) continue;
       const args = splitArgs(T, close, i + 1);
-      for (const idx of wrappers.get(t)) if (args[idx]) sink(args[idx][0], args[idx][0], args[idx][1]);
+      for (const set of sets) for (const idx of set) if (args[idx]) sink(args[idx][0], args[idx][0], args[idx][1]);
     }
   }
   return findings;
@@ -2192,7 +2323,11 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   for (const c of codes) collectParamsRows(c.tokens, paramsRows);
   const patternConsts = new Map(), patternWrappers = new Map();
   for (const c of codes) collectPatternConsts(c.ptokens, patternConsts);
-  for (const c of codes) findPatternUses(c.ptokens, '', patternConsts, patternWrappers, true);
+  const wrapperCount = () => [...patternWrappers.values()].reduce((n, s) => n + s.size, 0);
+  for (let round = 0, before = -1; round < 8 && before !== wrapperCount(); round++) {
+    before = wrapperCount();
+    for (const c of codes) findPatternUses(c.ptokens, '', patternConsts, patternWrappers, true);
+  }
   const patterns = [];
   for (const c of codes) {
     if (c.declOnly) continue;

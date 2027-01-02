@@ -1862,3 +1862,79 @@ test('pattern: never changes findings or the exit code, and the JSON carries its
   } finally { process.stdout.write = write; f.done(); }
   assert.match(text, /1 pattern\(s\) \(report only\)/);
 });
+
+const pats = (files) => run(files).patterns.map((x) => x.line);
+
+test('pattern: a .pattern assignment does not turn a same-named variable into a constant', () => {
+  const colliding = `void f() {\n  PluginScanRequest req{};\n  req.pattern = "${PAT}";\n  const char* pattern = "other";\n  ResolveRequired(pattern);\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': colliding }), [3]);
+  const lam = `void f() {\n  PluginScanRequest req{};\n  req.flags = PLUGIN_SCAN_FLAG_MAP_KEY;\n  req.pattern = "${PAT}";\n  auto g = [&](const char* pattern) { ResolveRequired(pattern); };\n  g("plain text");\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': lam }), []);
+});
+
+test('pattern: a local lambda that forwards its parameter to a scan helper is followed', () => {
+  const on = `static const char* kPat = "${PAT}";\nvoid f() {\n  auto find = [&](const char* p) { return ResolveOptional(self, "x", p); };\n  find(kPat);\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': on }), [4]);
+  const off = `static const char* kPat = "${PAT}";\nvoid f() {\n  auto find = [&](const char* p) { return Log(p); };\n  find(kPat);\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': off }), []);
+});
+
+test('pattern: a file-scope lambda is followed under its own name', () => {
+  const src = `static auto find = [](const char* p) { return ResolveOptional(p); };\nvoid f() { find("${PAT}"); }\n`;
+  assert.deepEqual(pats({ 'a.cpp': src }), [2]);
+});
+
+test('pattern: a request made with PluginMap::Request and a key is keyed', () => {
+  const keyed = `void f() {\n  auto r = PluginMap::Request("K.Name", nullptr, kind);\n  r.pattern = "${PAT}";\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': keyed }), []);
+  const bare = `void f() {\n  PluginScanRequest r{};\n  r.pattern = "${PAT}";\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': bare }), [3]);
+});
+
+test('pattern: a keyed lookup carrying the pattern as its fallback is not reported, a bare scan beside it is', () => {
+  const src = `void f() {\n  PluginMap::Function(scanner, self, "K.Name", "${PAT}", PLUGIN_SCAN_FUNCTION_START);\n  ResolveRequired("${PAT}");\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': src }), [3]);
+});
+
+test('pattern: keyed-ness is per request, not per function', () => {
+  const both = `void f() {\n  PluginScanRequest a{};\n  a.flags = PLUGIN_SCAN_FLAG_MAP_KEY;\n  a.pattern = "${PAT}";\n  PluginScanRequest b{};\n  b.pattern = "${PAT}";\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': both }), [6]);
+  const onlyKeyed = `void f() {\n  PluginScanRequest a{};\n  a.flags = PLUGIN_SCAN_FLAG_MAP_KEY;\n  a.pattern = "${PAT}";\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': onlyKeyed }), []);
+});
+
+test('pattern: raw strings are read as strings, and a comment opener inside one is not a comment', () => {
+  const direct = `void f() {\n  ResolveRequired(self, "h", R"(${PAT})");\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': direct }), [2]);
+  const opener = `const char* kMime = R"(\nimage/*\n)";\nvoid f() {\n  ResolveRequired("${PAT}");\n}\n`;
+  assert.deepEqual(pats({ 'a.cpp': opener }), [5]);
+});
+
+test('pattern: brace-initialised arrays, std::array, ternaries, wrapper chains and positional requests are followed', () => {
+  const arr = `static const char* kP[]{"${PAT}"};\nvoid f() { ResolveRequired(kP[0]); }\n`;
+  assert.equal(run({ 'a.cpp': arr }).patterns.length, 1);
+  const sa = `static std::array<const char*, 2> kP = {"${PAT}", "${PAT}"};\nvoid f() { ResolveRequired(kP[0]); }\n`;
+  assert.ok(run({ 'a.cpp': sa }).patterns.length >= 1);
+  const tern = `static const char* kA = "${PAT}";\nstatic const char* kB = "${PAT} 90";\nvoid f() { ResolveRequired(server ? kA : kB); }\n`;
+  assert.equal(run({ 'a.cpp': tern }).patterns.length, 2);
+  const chain = `static const char* kPat = "${PAT}";\nvoid* A(const char* p) { return ResolveOptional(p); }\nvoid* B(const char* q) { return A(q); }\nvoid f() { B(kPat); }\n`;
+  assert.deepEqual(pats({ 'a.cpp': chain }), [4]);
+  const pos = `void f() {\n  PluginScanRequest r{sizeof(PluginScanRequest), "Hook", "${PAT}", kind};\n}\n`;
+  assert.equal(run({ 'a.cpp': pos }).patterns.length, 1);
+});
+
+test('pattern: never changes the exit code in enforced, report or auto mode', () => {
+  const body = `void f() {\n  ResolveRequired("${PAT}");\n}\n`;
+  const f = fixture({ 'a.cpp': body });
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = () => true;
+  try {
+    const base = ['--plugin', 'Fake', '--sdk', f.sdk, '--source', f.src, '--allow', f.allowFile];
+    for (const m of ['enforce', 'report', 'auto']) assert.equal(main([...base, '--mode', m]), EXIT_OK, m);
+  } finally { process.stdout.write = write; f.done(); }
+});
+
+test('pattern: a positional request with a map key flag is not reported', () => {
+  const src = `void f() {\n  PluginScanRequest r{sizeof(PluginScanRequest), "Hook", "${PAT}", kind, PLUGIN_SCAN_FLAG_MAP_KEY, "K.Name"};\n}\n`;
+  assert.equal(run({ 'a.cpp': src }).patterns.length, 0);
+});
