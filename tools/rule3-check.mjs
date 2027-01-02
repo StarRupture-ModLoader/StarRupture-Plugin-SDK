@@ -100,6 +100,60 @@ const INTEGER_BITS = new Map([
 
 // ---- source text ---------------------------------------------------------
 
+// Dev builds define PLUGIN_DEV_ROW_FALLBACK; Release and Strict builds never do. Lines the
+// compiler leaves out of a Release build are blanked (newlines kept, so line numbers hold):
+// the body of `#ifdef PLUGIN_DEV_ROW_FALLBACK` or `#if defined(PLUGIN_DEV_ROW_FALLBACK)` up to
+// its `#else` or `#endif`, and the `#else` body of `#ifndef PLUGIN_DEV_ROW_FALLBACK`.
+// Every other conditional is left as it is.
+const DEV_ROW_MACRO = 'PLUGIN_DEV_ROW_FALLBACK';
+export function blankDevRowFallback(src, file = '') {
+  const lines = src.split('\n');
+  const stack = []; // { dev: 'ifdef' | 'ifndef' | null, skipping, line }
+  let skipDepth = 0;
+  let inComment = false;
+  const devRe = new RegExp(`^\\s*#\\s*(?:(ifdef|ifndef)\\s+${DEV_ROW_MACRO}|if\\s+defined\\s*(?:\\(\\s*${DEV_ROW_MACRO}\\s*\\)|\\s${DEV_ROW_MACRO}))\\s*(?://.*|/\\*.*)?$`);
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i].replace(/\r$/, '');
+    const m = inComment ? null : /^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b/.exec(text);
+    let blank = skipDepth > 0;
+    if (m) {
+      const kind = m[1];
+      if (kind === 'if' || kind === 'ifdef' || kind === 'ifndef') {
+        const dm = devRe.exec(text);
+        const dev = dm ? (dm[1] ?? 'ifdef') : null;
+        const skipping = dev === 'ifdef';
+        stack.push({ dev, skipping, line: i + 1 });
+        if (skipping) { skipDepth++; blank = true; }
+      } else if (kind === 'endif') {
+        const f = stack.pop();
+        if (f?.skipping) { skipDepth--; blank = true; }
+        else if (skipDepth > 0) blank = true;
+      } else if (stack.length) {
+        const f = stack[stack.length - 1];
+        if (f.dev) {
+          const want = f.dev === 'ifndef';
+          if (f.skipping !== want) { skipDepth += want ? 1 : -1; f.skipping = want; }
+          blank = true;
+        }
+      }
+    }
+    // Follow /* */ comments line by line on the original text; // and string literals end the scan of a line.
+    for (let j = 0; j < text.length; j++) {
+      if (inComment) { if (text[j] === '*' && text[j + 1] === '/') { inComment = false; j++; } }
+      else if (text[j] === '/' && text[j + 1] === '*') { inComment = true; j++; }
+      else if (text[j] === '/' && text[j + 1] === '/') break;
+      else if (text[j] === '"' || text[j] === "'") {
+        const q = text[j];
+        for (j++; j < text.length && text[j] !== q; j++) if (text[j] === '\\') j++;
+      }
+    }
+    if (blank) lines[i] = lines[i].replace(/[^\r]/g, ' ');
+  }
+  const open = stack.find((f) => f.skipping);
+  if (open) throw new Error(`${file}${file ? ':' : ''}${open.line}: the conditional on ${DEV_ROW_MACRO} opened here has no matching #endif, so the rest of the file would not be checked`);
+  return lines.join('\n');
+}
+
 // Comments, string and char literals, and preprocessor lines become spaces
 // (newlines kept, so lines and offsets still match).
 export function stripNonCode(src) {
@@ -217,7 +271,22 @@ const isNumber = (t) => t !== undefined && /^\d/.test(t);
 
 // ---- the Game-SDK index --------------------------------------------------
 
-const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*(?:public\s+)?(?:class\s+|struct\s+)?([\w:]+)(?:\s*,\s*(?:public\s+)?(?:class\s+|struct\s+)?[\w:]+)*)?\s*$/;
+const TYPE_HEAD = /^(class|struct)\s+(?:alignas\(\w+\)\s+)?(\w+)(?:\s+final)?(?:\s*:\s*([^;{]+?))?\s*$/;
+// The names in a base list, in order: `public A, public IB, public MIPad::Pad<0x8, 0x360>` is A, IB, Pad.
+const baseNames = (list) => {
+  const names = [];
+  let depth = 0, cur = '';
+  for (const ch of `${list},`) {
+    if (ch === '<') depth++;
+    else if (ch === '>') depth--;
+    if (ch === ',' && depth === 0) {
+      const m = /([\w:]+)\s*(?:<.*>)?\s*$/.exec(cur);
+      if (m) names.push(m[1].replace(/^.*::/, ''));
+      cur = '';
+    } else cur += ch;
+  }
+  return names;
+};
 const MEMBER_LINE = /^\t(\S.*?)\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/;
 const MEMBER_NAME = /^\t\S.*?\s+(\w+)(?:\[[^\]]*\])?\s*(?::\s*\d+)?;\s*\/\/\s*0x[0-9A-Fa-f]+\(0x/gm;
 const METHOD_LINE = /^\t(?:static\s+|virtual\s+)*(\S.*?)\s+(\w+)\s*\(.*\)\s*(?:const\s*)?(?:;|override;|$)/;
@@ -245,7 +314,7 @@ export function loadSdkIndex(sdkDir) {
       const ln = raw.replace(/\r$/, '');
       if (!cur) {
         const h = TYPE_HEAD.exec(ln);
-        if (h) cur = { name: h[2], kind: h[1], base: h[3] ? h[3].replace(/^.*::/, '') : null, pkg, members: new Map(), methods: new Map() };
+        if (h) cur = { name: h[2], kind: h[1], bases: h[3] ? baseNames(h[3]) : [], pkg, members: new Map(), methods: new Map() };
         continue;
       }
       if (ln.startsWith('};')) {
@@ -395,12 +464,27 @@ class Context {
   }
   localType(key) { return key?.includes('::') ? this.localTypesQualified.get(key) ?? null : this.localTypes.get(key) ?? null; }
 
+  // `cls` and every class it derives from, the first base line first, each once.
+  ancestry(cls) {
+    const out = [];
+    const seen = new Set();
+    const stack = [cls];
+    while (stack.length && out.length < 256) {
+      const c = this.index.get(stack.pop());
+      if (!c || seen.has(c.name)) continue;
+      seen.add(c.name);
+      out.push(c);
+      for (let i = c.bases.length - 1; i >= 0; i--) stack.push(c.bases[i]);
+    }
+    return out;
+  }
+
   // The class that declares `member`, walking the bases.
   findMember(cls, member) {
     const key = cls + '\0' + member;
     if (this.memberCache.has(key)) return this.memberCache.get(key);
     let found = null;
-    for (let c = this.index.get(cls), guard = 0; c && guard < 64; c = c.base ? this.index.get(c.base) : null, guard++) {
+    for (const c of this.ancestry(cls)) {
       if (c.members.has(member)) { found = { owner: c.name, text: c.members.get(member), game: !this.isEnginePkg(c.pkg) }; break; }
     }
     this.memberCache.set(key, found);
@@ -408,7 +492,7 @@ class Context {
   }
 
   methodReturn(cls, name) {
-    for (let c = this.index.get(cls), guard = 0; c && guard < 64; c = c.base ? this.index.get(c.base) : null, guard++) {
+    for (const c of this.ancestry(cls)) {
       if (c.methods.has(name)) return typeFromText(c.methods.get(name));
     }
     return null;
@@ -1639,7 +1723,7 @@ export function check({ plugin, sdkDir, sources, decls = [], allowFile, mode = '
   const sameFile = (a, b) => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
   const declFiles = listSources(decls.filter((d) => existsSync(d))).filter((f) => !files.some((g) => sameFile(f, g)));
   const codes = [...files, ...declFiles].map((f, i) => {
-    const code = stripNonCode(readFileSync(f, 'utf8'));
+    const code = stripNonCode(blankDevRowFallback(readFileSync(f, 'utf8'), f));
     return { file: f, code, tokens: prepareFile(code, operationStats), declOnly: i >= files.length };
   });
   const rel = (f) => relative(pathRoot(f, sources), f).split(sep).join('/');

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { check, main, listSources, applyAllow, stripNonCode, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
+import { check, main, listSources, applyAllow, stripNonCode, blankDevRowFallback, declaresMigrated, loadAllow, EXIT_OK, EXIT_USAGE, EXIT_VIOLATION } from './rule3-check.mjs';
 
 const member = (type, name, off) => `\t${type.padEnd(45)} ${name};`.padEnd(70) + ` // 0x${off.toString(16).padStart(4, '0')}(0x0008)(ZeroConstructor)`;
 
@@ -25,6 +25,18 @@ const CHIMERA = [
   member('struct FCrItem', 'Held', 0x48),
   member('TArray<struct FCrItem>', 'Items', 0x58),
   '\tclass UCrHealth* GetSelf() const;',
+  '};',
+  '',
+  'class UCrMixin : public UObject',
+  '{',
+  'public:',
+  member('int32', 'MixinRevision', 0x10),
+  '};',
+  '',
+  'class UCrMultiBase final : public UCrHealth, public ICrThingInterface, public UCrMixin, public MIPad::Pad<0x8, 0x360>',
+  '{',
+  'public:',
+  member('int32', 'MultiValue', 0x90),
   '};',
   '',
   'struct FCrItem final',
@@ -1065,6 +1077,151 @@ test('comments and strings are not scanned', () => {
   assert.equal(stripNonCode('a // b\nc').includes('b'), false);
 });
 
+const devRead = (ind = '') => `${ind}float x = h->CurrentHealth;`;
+
+test('a read inside PLUGIN_DEV_ROW_FALLBACK is skipped, a read outside is flagged', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#endif',
+    '  float y = h->Revision;',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5]);
+  const d = run({ 'a.cpp': 'void f(SDK::UCrHealth* h) {\n#if defined(PLUGIN_DEV_ROW_FALLBACK)\n' + devRead() + '\n#endif\n}\n' });
+  assert.deepEqual(d.findings, []);
+});
+
+test('the #else body of PLUGIN_DEV_ROW_FALLBACK is scanned, the #ifndef body too', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '#ifndef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5, 8]);
+});
+
+test('other conditionals are untouched and nesting inside a skipped block balances', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    '#if 1',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '#ifdef OTHER',
+    devRead(),
+    '#endif',
+    '#endif',
+    '#ifdef OTHER',
+    devRead(),
+    '#endif',
+    devRead(),
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [13, 15]);
+});
+
+test('blanking keeps every line and length', () => {
+  const src = 'a\r\n#ifdef PLUGIN_DEV_ROW_FALLBACK\r\nb\r\n#endif\r\nc\n';
+  const out = blankDevRowFallback(src);
+  assert.equal(out.split('\n').length, src.split('\n').length);
+  assert.equal(out.length, src.length);
+  assert.equal(out.includes('b'), false);
+  assert.ok(out.includes('c'));
+});
+
+test('#elif ends an ifdef block and keeps an ifndef body skipped', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#elif OTHER',
+    devRead(),
+    '#endif',
+    '#ifndef PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#elif OTHER',
+    devRead(),
+    '#endif',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5, 8]);
+});
+
+test('#if defined X without parentheses and spaced directives are recognised, CRLF with a trailing comment too', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#if defined PLUGIN_DEV_ROW_FALLBACK',
+    devRead(),
+    '#endif',
+    '#  ifdef   PLUGIN_DEV_ROW_FALLBACK  // dev only\r',
+    devRead(),
+    '  #  endif // dev\r',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK // dev\r',
+    devRead(),
+    '#endif\r',
+    devRead(),
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [11]);
+});
+
+test('a missing #endif fails the check and names the macro and line', () => {
+  assert.throws(() => run({ 'a.cpp': 'void f() {}\n#ifdef PLUGIN_DEV_ROW_FALLBACK\nint x;\n' }),
+    /a\.cpp:2: .*PLUGIN_DEV_ROW_FALLBACK.*no matching #endif/);
+});
+
+test('directives inside a block comment are ignored', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '/*',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    '*/',
+    devRead(),
+    '/* x',
+    '#endif',
+    '*/',
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [5]);
+});
+
+test('#else and #elif of a nested conditional inside a skipped block do not end the skip', () => {
+  const r = run({ 'a.cpp': [
+    'void f(SDK::UCrHealth* h) {',
+    '#ifdef PLUGIN_DEV_ROW_FALLBACK',
+    '#ifdef A',
+    '#ifndef B',
+    devRead(),
+    '#elif C',
+    devRead(),
+    '#else',
+    devRead(),
+    '#endif',
+    '#else',
+    devRead(),
+    '#endif',
+    '#else',
+    devRead(),
+    '#endif',
+    devRead(),
+    '}',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.line), [15, 17]);
+});
+
 test('PLUGIN_MAP_MIGRATED turns auto mode into enforcement', () => {
   const body = 'void f(SDK::UCrHealth* h) { h->CurrentHealth = 0; }\n';
   const notMigrated = run({ 'a.cpp': body }, { mode: 'auto' });
@@ -1190,6 +1347,21 @@ test('a self-referential namespace alias does not recurse forever', () => {
 test('a class that lists interface bases after its first base is indexed', () => {
   const r = run({ 'a.cpp': 'int f(SDK::UEngineMultiBase* mesh) { return mesh->SocketList; }\n' });
   assert.deepEqual(r.findings, []);
+});
+
+test('a member read on a class with several bases is reported for every base', () => {
+  const r = run({ 'a.cpp': [
+    'int f(SDK::UCrMultiBase* a) { return a->MultiValue + a->CurrentHealth + a->MixinRevision; }',
+  ].join('\n') });
+  assert.deepEqual(r.findings.map((x) => x.member ?? x.name).sort(), ['CurrentHealth', 'MixinRevision', 'MultiValue']);
+});
+
+test('a member read on a single-base class is still reported', () => {
+  const r = run({ 'a.cpp': [
+    'int f(SDK::UCrHealth* a) { return a->CurrentHealth; }',
+    'inline auto Item_Size = SR_SIZE(FCrItem);',
+  ].join('\n') });
+  assert.equal(r.findings.length, 1);
 });
 
 test('template arguments of a specialization are not declared plugin types', () => {
